@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use rodio::{Decoder, OutputStream, Sink};
 use serde::{Deserialize, Serialize};
-use std::{fs::{self, File}, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::mpsc::{self, Receiver, Sender}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{fs::{self, File}, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender}}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -12,11 +12,13 @@ const LEGACY_VOICE: &str = "Young American woman in her early twenties, slightly
 const PREVIOUS_VOICE: &str = "Native American English woman in her twenties with a slightly husky mid-low voice. Natural conversational pace, dry sarcasm and a deadpan delivery. Clear studio recording, no background noise.";
 const LAST_VOICE: &str = "American English-speaking woman in her twenties with a slightly husky mid-low voice.";
 const LAST_DESIGN: &str = "Young adult woman, conversational American English, warm clear mid-register speaking voice.";
-const VOICE: &str = "Young adult woman, American English, ordinary conversational speech.";
+const CASUAL_VOICE: &str = "Young adult woman, American English, ordinary conversational speech.";
+const VOICE: &str = "American woman in her early twenties, clear mid-low register, slightly husky and lightly creaky at phrase endings, natural close-mic conversational voice.";
 const AUDITION_TEXT: &str = "Okay, seriously? I mean, come on. You really think that is the best recommendation?";
 const AUDITION_COUNT: usize = 4;
 const VOICE_PRESETS: &[(&str, &str)] = &[
-    ("Casual", VOICE),
+    ("TikTok ragebait", VOICE),
+    ("Casual", CASUAL_VOICE),
     ("Bright", "Young adult woman with a bright, light American English speaking voice."),
     ("Relaxed", "Adult woman with a soft, relaxed mid-register American English speaking voice."),
     ("Confident", "Adult woman with a clear, confident, naturally resonant American English speaking voice."),
@@ -24,12 +26,15 @@ const VOICE_PRESETS: &[(&str, &str)] = &[
 ];
 const LAST_DELIVERY: &str = "Animated conversational sarcasm, playful mockery escalating to audible exasperation, expressive pitch and stress, natural audible breaths and a pointed final punchline.";
 const LAST_ACTING: &str = "Casually teasing a friend, with spontaneous conversational intonation, relaxed connected speech and a genuinely exasperated final sentence. Not a presenter or announcer.";
-const EXPRESSIVE: &str = "Informal, mildly amused, speaking to a friend.";
+const CASUAL_DELIVERY: &str = "Informal, mildly amused, speaking to a friend.";
+const EXPRESSIVE: &str = "Off-the-cuff TikTok commentary, brisk and conversational, teasing disbelief, dry sarcasm, clipped emphatic list items, mounting exasperation, sharp deadpan finish. Natural uneven rhythm and clear articulation.";
 const LAST_SCRIPT: &str = "Anime fans when you ask them for recommendations:\n\nAttack on Titan. One Piece. Demon Slayer. Jujutsu Kaisen.\n\n[sigh] Please stop recommending anime to people.";
 const EXPRESSIVE_SCRIPT: &str = SCRIPT;
 const DELIVERY_PRESETS: &[(&str, &str)] = &[
     ("Natural", "Spontaneous conversational delivery with natural pitch variation, expressive stress and audible breaths."),
-    ("Sarcastic", EXPRESSIVE),
+    ("TikTok ragebait", EXPRESSIVE),
+    ("Sarcastic", "Dry, conversational sarcasm with subtle disbelief and a pointed punchline."),
+    ("Casual", CASUAL_DELIVERY),
     ("Amused", "Playfully amused, smiling voice with lively pitch and light laughter."),
     ("Excited", "Excited and enthusiastic, energetic pace, wide pitch variation and emphatic stress."),
     ("Angry", "Frustrated and angry, sharp emphasis and forceful delivery."),
@@ -140,6 +145,12 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    fn migrate_voice_defaults(&mut self) {
+        if self.voice == CASUAL_VOICE && self.delivery == CASUAL_DELIVERY {
+            self.voice = VOICE.into();
+            self.delivery = EXPRESSIVE.into();
+        }
+    }
     fn validate(&self) -> Result<(), String> {
         parse_script(&self.text)?;
         for (name, path) in [("Inference executable", &self.engine), ("VoxCPM2 GGUF", &self.base)] {
@@ -249,8 +260,17 @@ fn record_eos_status(take: &mut Take, work: &Path, count: usize) {
 enum Event { Log(String), Done(Result<Take, String>), Auditions(Vec<Take>), Cancelled }
 struct Job { rx: Receiver<Event>, cancel: Sender<()>, started: Instant, worker: Option<thread::JoinHandle<()>> }
 impl Drop for Job { fn drop(&mut self) { let _ = self.cancel.send(()); if let Some(worker) = self.worker.take() { let _ = worker.join(); } } }
-fn relay<R: std::io::Read + Send + 'static>(reader: R, tx: Sender<Event>) -> thread::JoinHandle<()> {
-    thread::spawn(move || { for line in BufReader::new(reader).lines().map_while(Result::ok) { let _ = tx.send(Event::Log(line)); } })
+const CUDA_GRAPH_WARNING: &str = "ggml_cuda_graph_set_enabled: disabling CUDA graphs due to GPU architecture";
+
+fn relay<R: std::io::Read + Send + 'static>(reader: R, tx: Sender<Event>, graph_warning_seen: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            if line.trim() == CUDA_GRAPH_WARNING && graph_warning_seen.swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            let _ = tx.send(Event::Log(line));
+        }
+    })
 }
 fn stop(child: &mut Child) { let _ = child.kill(); let _ = child.wait(); }
 fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job {
@@ -279,7 +299,9 @@ fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job
         command.env("VOXCPM2_PROBE_PCM_DIR",&work).env("VOXCPM2_PROMPT_CACHE_DIR",work.join("cache"));
         #[cfg(windows)] command.creation_flags(0x08000000);
         let mut child = match command.spawn() { Ok(c) => c, Err(e) => { let _ = fs::remove_dir_all(&work); let _ = tx.send(Event::Done(Err(format!("Could not start inference: {e}")))); return; } };
-        let stdout = relay(child.stdout.take().unwrap(), tx.clone()); let stderr = relay(child.stderr.take().unwrap(), tx.clone());
+        let graph_warning_seen = Arc::new(AtomicBool::new(false));
+        let stdout = relay(child.stdout.take().unwrap(), tx.clone(), Arc::clone(&graph_warning_seen));
+        let stderr = relay(child.stderr.take().unwrap(), tx.clone(), graph_warning_seen);
         let result = loop {
             if !matches!(cancel_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) { stop(&mut child); break None; }
             match child.try_wait() { Ok(Some(status)) => break Some(if status.success() { if audition { Ok(None) } else { assemble_speech(&parts, &work, &output).and_then(|_| Take::read(output.clone(), seed, started.elapsed().as_secs_f32())).map(Some) } } else { Err(format!("Inference exited with {status}. See the engine log.")) }), Ok(None) => thread::sleep(Duration::from_millis(80)), Err(e) => { stop(&mut child); break Some(Err(e.to_string())); } }
@@ -375,6 +397,7 @@ impl App {
             if settings.delivery.is_empty() || settings.delivery == LAST_DELIVERY || settings.delivery == LAST_ACTING { settings.delivery = EXPRESSIVE.into(); }
             if settings.text == LAST_SCRIPT { settings.text = EXPRESSIVE_SCRIPT.into(); }
         }
+        settings.migrate_voice_defaults();
         if settings.engine == "backend/voxcpm2-cli.exe" { settings.engine = Settings::default().engine; }
         if settings.base == "models/VoxCPM2-BaseLM-Q8_0.gguf" { settings.base = Settings::default().base; }
         if fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
@@ -856,6 +879,41 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn ragebait_defaults_and_migration_preserve_custom_settings() {
+        let mut s = Settings::default();
+        assert!(s.voice.contains("slightly husky"));
+        assert!(s.delivery.contains("TikTok"));
+        let request = s.request(42);
+        assert_eq!(request["requests"][0]["text"], format!("({}, {}){}", VOICE, EXPRESSIVE, SCRIPT.split_whitespace().collect::<Vec<_>>().join(" ")));
+        s.voice = CASUAL_VOICE.into();
+        s.delivery = CASUAL_DELIVERY.into();
+        s.text = "Custom narration.".into();
+        s.migrate_voice_defaults();
+        assert_eq!(s.voice, VOICE);
+        assert_eq!(s.delivery, EXPRESSIVE);
+        assert_eq!(s.text, "Custom narration.");
+        s.voice = "My custom voice".into();
+        s.delivery = CASUAL_DELIVERY.into();
+        s.migrate_voice_defaults();
+        assert_eq!(s.voice, "My custom voice");
+        assert_eq!(s.delivery, CASUAL_DELIVERY);
+    }
+
+    #[test] fn cuda_graph_warning_is_deduplicated_across_streams_per_run() {
+        for _ in 0..2 {
+            let (tx, rx) = mpsc::channel();
+            let seen = Arc::new(AtomicBool::new(false));
+            let stdout = relay(std::io::Cursor::new(format!("{CUDA_GRAPH_WARNING}\n{CUDA_GRAPH_WARNING}\nrequest_id=speech\n")), tx.clone(), Arc::clone(&seen));
+            let stderr = relay(std::io::Cursor::new(format!("{CUDA_GRAPH_WARNING}\nother engine warning\nother engine warning\n")), tx, seen);
+            stdout.join().unwrap();
+            stderr.join().unwrap();
+            let lines: Vec<String> = rx.try_iter().filter_map(|event| if let Event::Log(line) = event { Some(line) } else { None }).collect();
+            assert_eq!(lines.iter().filter(|line| line.as_str() == CUDA_GRAPH_WARNING).count(), 1);
+            assert_eq!(lines.iter().filter(|line| line.as_str() == "other engine warning").count(), 2);
+            assert!(lines.iter().any(|line| line == "request_id=speech"));
+        }
+    }
+
     #[test] fn native_prompt() { let mut s=Settings::default(); s.voice="Dry sarcasm".into(); s.delivery.clear(); s.text="Hello.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello."); s.voice.clear(); assert_eq!(s.prompt(),"Hello."); }
     #[test] fn design_prompt_preserves_conditioning_and_normalizes_layout() { let mut s=Settings::default(); s.voice="Dry\n sarcasm".into(); s.delivery.clear(); s.text="Hello.\n\nOne Piece.\nGoodbye.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello. One Piece. Goodbye."); }
     #[test] fn delivery_and_native_tags() {

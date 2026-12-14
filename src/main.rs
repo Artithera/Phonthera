@@ -14,7 +14,7 @@ const LAST_VOICE: &str = "American English-speaking woman in her twenties with a
 const LAST_DESIGN: &str = "Young adult woman, conversational American English, warm clear mid-register speaking voice.";
 const CASUAL_VOICE: &str = "Young adult woman, American English, ordinary conversational speech.";
 const VOICE: &str = "American woman in her early twenties, clear mid-low register, slightly husky and lightly creaky at phrase endings, natural close-mic conversational voice.";
-const AUDITION_TEXT: &str = "Okay, seriously? I mean, come on. You really think that is the best recommendation?";
+const AUDITION_TEXT: &str = "Okay, seriously? I mean, come on. You really think that is the best recommendation? Look, I get why people like it. But there are so many other shows out there, and nobody ever talks about them.";
 const AUDITION_COUNT: usize = 4;
 const VOICE_PRESETS: &[(&str, &str)] = &[
     ("TikTok ragebait", VOICE),
@@ -55,6 +55,29 @@ const VOCAL_TAGS: &[(&str, &str, &str)] = &[
 ];
 const TEXT_CHUNK_SIZE: u32 = 2048;
 const SAMPLE_RATE: u32 = 48000;
+const HISTORY_LIMIT: usize = 100;
+
+fn playback_volume(value: f32) -> f32 {
+    if value.is_finite() { value.clamp(0.0, 1.0) } else { 1.0 }
+}
+
+fn absolute_path(path: &str) -> Result<String, String> {
+    std::path::absolute(path).map_err(|e| format!("Could not resolve path {path}: {e}"))?
+        .into_os_string().into_string().map_err(|_| "The engine requires a Unicode file path.".into())
+}
+
+fn validate_reference(path: &Path) -> Result<(), String> {
+    let reader = hound::WavReader::open(path).map_err(|e| format!("Invalid reference WAV: {e}"))?;
+    let spec = reader.spec();
+    if spec.sample_rate == 0 || spec.channels == 0 || reader.duration() == 0 {
+        return Err("Reference WAV contains no audio.".into());
+    }
+    // The pinned engine is configured with a 576000-sample, 16 kHz encoder buffer.
+    if u64::from(reader.duration()) > u64::from(spec.sample_rate) * 36 {
+        return Err("Reference WAV exceeds the engine's 36-second capacity. Select a shorter clean speech sample.".into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, PartialEq)]
 enum ScriptPart { Speech(String), Wait(u32) }
@@ -140,10 +163,11 @@ struct Settings {
     voice_defaults_migrated: bool,
     reference: String, reference_text: String, cpu: bool, steps: u32, cfg: f32,
     seed: u32, random_seed: bool, max_steps: u32,
+    volume: f32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: EXPRESSIVE.into(), voice_defaults_migrated: true, reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0 }
+        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: EXPRESSIVE.into(), voice_defaults_migrated: true, reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0, volume: 1.0 }
     }
 }
 impl Settings {
@@ -162,11 +186,17 @@ impl Settings {
         for (name, path) in [("Inference executable", &self.engine), ("VoxCPM2 GGUF", &self.base)] {
             if !Path::new(path).is_file() { return Err(format!("{name} not found: {path}")); }
         }
-        if !self.reference.trim().is_empty() && !Path::new(&self.reference).is_file() { return Err("Reference WAV not found.".into()); }
+        if !self.reference.trim().is_empty() { validate_reference(Path::new(&self.reference))?; }
         let invalid_control = |s: &str| s.contains('(') || s.contains(')');
         if invalid_control(&self.delivery) || (self.reference.trim().is_empty() && invalid_control(&self.voice)) {
             return Err("Remove parentheses from active voice and delivery instructions; they are reserved by VoxCPM2.".into());
         }
+        Ok(())
+    }
+    fn resolve_paths(&mut self) -> Result<(), String> {
+        self.engine = absolute_path(&self.engine)?;
+        self.base = absolute_path(&self.base)?;
+        if !self.reference.trim().is_empty() { self.reference = absolute_path(&self.reference)?; }
         Ok(())
     }
     #[cfg(test)]
@@ -210,7 +240,7 @@ impl Settings {
     }
 }
 
-struct Take { path: PathBuf, audition: bool, seed: u32, duration: f32, sample_rate: u32, peaks: Vec<f32>, elapsed: f32, eos_diagnostics: Option<PathBuf> }
+struct Take { path: PathBuf, audition: bool, restored: bool, seed: u32, duration: f32, sample_rate: u32, peaks: Vec<f32>, elapsed: f32, eos_diagnostics: Option<PathBuf> }
 impl Take {
     #[cfg(test)]
     fn read(path: PathBuf, seed: u32, elapsed: f32) -> Result<Self, String> {
@@ -234,8 +264,46 @@ impl Take {
             hound::SampleFormat::Float => for (i, sample) in wav.samples::<f32>().enumerate() { accumulate(i, sample.map_err(|e| e.to_string())?)?; },
             hound::SampleFormat::Int => { let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1); for (i, sample) in wav.samples::<i32>().enumerate() { accumulate(i, sample.map_err(|e| e.to_string())? as f32 / scale)?; } }
         }
-        Ok(Self { path, audition: false, seed, duration: samples as f32 / spec.channels as f32 / spec.sample_rate as f32, sample_rate: spec.sample_rate, peaks, elapsed, eos_diagnostics: None })
+        if !peaks.iter().any(|&peak| peak > 0.0) { return Err("The generated WAV contains only silence.".into()); }
+        Ok(Self { path, audition: false, restored: false, seed, duration: samples as f32 / spec.channels as f32 / spec.sample_rate as f32, sample_rate: spec.sample_rate, peaks, elapsed, eos_diagnostics: None })
     }
+}
+
+// Existing takes are named by the generator. Ignore arbitrary user files and scratch data.
+fn history_identity(path: &Path) -> Option<(u128, u32, Option<usize>)> {
+    let name = path.file_name()?.to_str()?.strip_prefix("take-")?.strip_suffix(".wav")?;
+    let (stem, audition) = if let Some((stem, index)) = name.split_once(".audition-") {
+        let index = index.parse::<usize>().ok()?;
+        if index >= AUDITION_COUNT { return None; }
+        (stem, Some(index))
+    } else { (name, None) };
+    let (time, seed) = stem.split_once('-')?;
+    let time = time.parse::<u128>().ok()?;
+    let seed = seed.parse::<u32>().ok()?;
+    if seed > i32::MAX as u32 { return None; }
+    Some((time, seed, audition))
+}
+
+fn recover_history(directory: &Path) -> Vec<Take> {
+    let Ok(entries) = fs::read_dir(directory) else { return Vec::new(); };
+    let mut candidates: Vec<_> = entries.filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let (time, seed, audition) = history_identity(&path)?;
+            Some((time, seed, audition, path))
+        }).collect();
+    candidates.sort_unstable_by_key(|(time, seed, audition, _)| (*time, *seed, *audition));
+    let skip = candidates.len().saturating_sub(HISTORY_LIMIT);
+    candidates.into_iter().skip(skip).filter_map(|(time, seed, audition, path)| {
+        let mut take = Take::read_cancellable(path, audition.map_or(seed, |i| audition_seed(seed, i)), 0.0, &AtomicBool::new(false)).ok()?;
+        take.audition = audition.is_some();
+        take.restored = true;
+        let work = directory.join(format!("take-{time}-{seed}.work"));
+        // Older failed or unconfirmed generations leave their work directory on disk.
+        if work.is_dir() { take.eos_diagnostics = Some(work); }
+        Some(take)
+    }).collect()
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
@@ -299,9 +367,11 @@ fn assemble_speech_cancellable(parts: &[ScriptPart], work: &Path, output: &Path,
     writer.finalize().map_err(|e| e.to_string())
 }
 
-fn record_eos_status(take: &mut Take, work: &Path, count: usize) {
+fn record_eos_status(take: &mut Take, work: &Path, count: usize, cpu: bool) {
     let confirmed = fs::read_to_string(work.join("engine.log"))
-        .is_ok_and(|log| log.lines().filter(|line| line.contains("eos_accepted_at_patch")).count() >= count);
+        .is_ok_and(|log| if count == 1 { log.contains("eos_accepted_at_patch") } else {
+            eos_by_block(&log, count, cpu).into_iter().all(|ok| ok)
+        });
     take.eos_diagnostics = (!confirmed).then(|| work.to_path_buf());
 }
 
@@ -471,7 +541,7 @@ fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job
                 Event::Cancelled
             } else {
                 Event::Done(result.map(|mut take| {
-                    record_eos_status(&mut take, &work, count);
+                    record_eos_status(&mut take, &work, count, settings.backend() == "cpu");
                     if take.eos_diagnostics.is_none() { let _ = fs::remove_dir_all(&work); }
                     take
                 }))
@@ -489,15 +559,16 @@ fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job
 
 struct Player { sink: Sink, _stream: OutputStream }
 impl Player {
-    fn open(path: &Path) -> Result<Self, String> {
+    fn open(path: &Path, volume: f32) -> Result<Self, String> {
         let (stream, handle) = OutputStream::try_default().map_err(|e| e.to_string())?;
         let sink = Sink::try_new(&handle).map_err(|e| e.to_string())?;
         let decoder = Decoder::new(BufReader::new(File::open(path).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
+        sink.set_volume(playback_volume(volume));
         sink.append(decoder); Ok(Self { sink, _stream: stream })
     }
 }
 
-struct App { settings: Settings, setup: Option<Child>, job: Option<Job>, takes: Vec<Take>, selected: Option<usize>, player: Option<Player>, logs: Vec<String>, message: String, cancelling: bool, log_open: bool, wait_seconds: f32 }
+struct App { settings: Settings, setup: Option<Child>, job: Option<Job>, history: Option<Receiver<Vec<Take>>>, takes: Vec<Take>, selected: Option<usize>, player: Option<Player>, logs: Vec<String>, message: String, cancelling: bool, log_open: bool, wait_seconds: f32 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
@@ -547,7 +618,13 @@ impl App {
         if settings.engine == "backend/voxcpm2-cli.exe" { settings.engine = Settings::default().engine; }
         if settings.base == "models/VoxCPM2-BaseLM-Q8_0.gguf" { settings.base = Settings::default().base; }
         if first_launch && fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
-        Self { settings, setup: None, job: None, takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false, wait_seconds: 3.0 }
+        settings.volume = playback_volume(settings.volume);
+        let (tx, history) = mpsc::channel();
+        thread::spawn(move || {
+            let directory = std::path::absolute("takes").unwrap_or_else(|_| PathBuf::from("takes"));
+            let _ = tx.send(recover_history(&directory));
+        });
+        Self { settings, setup: None, job: None, history: Some(history), takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false, wait_seconds: 3.0 }
     }
     fn setup_needed(&self) -> bool {
         let defaults = Settings::default();
@@ -583,21 +660,34 @@ impl App {
         let mut settings = self.settings.clone();
         if audition { settings.text = AUDITION_TEXT.into(); settings.reference.clear(); settings.reference_text.clear(); }
         if let Err(e) = settings.validate() { self.message = e; return; }
-        // Sequence-file references are resolved relative to request.json by audio.cpp.
-        // Use a normal absolute path (not Windows' canonicalize extended-length prefix).
-        if !settings.reference.trim().is_empty() {
-            match std::path::absolute(&settings.reference) {
-                Ok(path) => settings.reference = path.to_string_lossy().into_owned(),
-                Err(e) => { self.message = format!("Could not resolve reference WAV path: {e}"); return; }
-            }
-        }
-        let output_dir = PathBuf::from("takes");
+        // Resolve every engine input and workspace path against the app directory.
+        if let Err(e) = settings.resolve_paths() { self.message = e; return; }
+        let output_dir = match std::path::absolute("takes") {
+            Ok(path) => path,
+            Err(e) => { self.message = format!("Could not resolve takes directory: {e}"); return; }
+        };
         if let Err(e) = fs::create_dir_all(&output_dir) { self.message = e.to_string(); return; }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let seed = if audition || self.settings.random_seed { (now as u32) & 0x7fff_ffff } else { self.settings.seed };
         let output = output_dir.join(format!("take-{now}-{seed}.wav"));
         self.logs.clear(); self.message.clear(); self.cancelling = false;
         self.job = Some(launch(settings, output, seed, audition));
+    }
+    fn poll_history(&mut self) {
+        let Some(history) = &self.history else { return; };
+        match history.try_recv() {
+            Ok(mut takes) => {
+                // A generation could finish before the background scan. Keep the live take.
+                takes.retain(|old| !self.takes.iter().any(|current| current.path == old.path));
+                let count = takes.len();
+                self.takes.splice(..0, takes);
+                self.selected = self.selected.map(|i| i + count)
+                    .or_else(|| self.takes.len().checked_sub(1));
+                self.history = None;
+            },
+            Err(mpsc::TryRecvError::Disconnected) => { self.history = None; },
+            Err(mpsc::TryRecvError::Empty) => {},
+        }
     }
     fn poll(&mut self) {
         let Some(job) = &self.job else { return; };
@@ -635,7 +725,7 @@ impl App {
     }
     fn play(&mut self) {
         if let Some(p) = &self.player { if !p.sink.empty() { if p.sink.is_paused() { p.sink.play(); } else { p.sink.pause(); } return; } }
-        if let Some(i) = self.selected { match Player::open(&self.takes[i].path) { Ok(p) => self.player = Some(p), Err(e) => self.message = e } }
+        if let Some(i) = self.selected { match Player::open(&self.takes[i].path, self.settings.volume) { Ok(p) => self.player = Some(p), Err(e) => self.message = e } }
     }
     fn export(&mut self) {
         if let Some(i) = self.selected { if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).set_file_name("narration.wav").save_file() { let src = &self.takes[i].path; if fs::canonicalize(src).ok().zip(fs::canonicalize(&path).ok()).is_some_and(|(a,b)| a == b) { self.message = "Already saved at that location.".into(); return; } self.message = match fs::copy(src, &path) { Ok(_) => format!("Saved {}", path.display()), Err(e) => e.to_string() }; } }
@@ -843,13 +933,14 @@ impl App {
                     ui.add_space(4.0);
                     section(ui, "Takes");
                     if self.takes.is_empty() {
-                        muted(ui, "No takes in this session.");
+                        muted(ui, if self.history.is_some() { "Loading previous takes..." } else { "No takes yet." });
                     } else {
                         for i in (0..self.takes.len()).rev() {
                             let selected = self.selected == Some(i);
                             let take = &self.takes[i];
                             let title = format!("{} {:02}    {}", if take.audition { "Voice" } else { "Take" }, i+1, clock(take.duration));
-                            let detail = format!("Seed {} / {:.1}s render{}", take.seed, take.elapsed, if take.eos_diagnostics.is_some() { " / Ending not verified" } else { "" });
+                            let render = if take.restored { "Previous session".into() } else { format!("{:.1}s render", take.elapsed) };
+                            let detail = format!("Seed {} / {}{}", take.seed, render, if take.eos_diagnostics.is_some() { " / Ending not verified" } else { "" });
                             let fill = if selected { Color32::from_rgb(30, 51, 45) } else { PANEL };
                             let response = ui.add_sized(
                                 [ui.available_width(), 36.0],
@@ -921,7 +1012,7 @@ impl App {
                 let duration = take.duration;
                 let progress = (position / duration.max(0.001)).clamp(0.0, 1.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Take {:02}", i+1)).strong());
+                    ui.label(RichText::new(format!("{} {:02}", if take.audition { "Voice" } else { "Take" }, i+1)).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         muted(ui, format!("{:.1} kHz / WAV", take.sample_rate as f32 / 1000.0));
                     });
@@ -934,7 +1025,7 @@ impl App {
                 ui.horizontal(|ui| {
                     muted(ui, clock(position.min(duration)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        muted(ui, format!("{} / {:.1}s render", clock(duration), take.elapsed));
+                        muted(ui, if take.restored { clock(duration) } else { format!("{} / {:.1}s render", clock(duration), take.elapsed) });
                     });
                 });
                 (take.seed, true)
@@ -942,11 +1033,17 @@ impl App {
                 waveform(ui, None, 0.0);
                 (0, false)
             };
+            ui.horizontal(|ui| {
+                muted(ui, "Volume");
+                if ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).step_by(0.01).custom_formatter(|value, _| format!("{:.0}%", value * 100.0)).custom_parser(|text| text.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0))).changed() {
+                    if let Some(player) = &self.player { player.sink.set_volume(playback_volume(self.settings.volume)); }
+                }
+            });
             ui.add_enabled_ui(enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(if playing { "Pause" } else { "Play" }).clicked() { self.play(); }
                     if ui.button("Stop").clicked() { self.player = None; }
-                    if ui.button("Export WAV").clicked() { self.export(); }
+                    if ui.button("Export WAV").on_hover_text("Export original audio; playback volume does not affect the WAV").clicked() { self.export(); }
                     if ui.add_enabled(self.job.is_none() && self.setup.is_none(), egui::Button::new("Use seed")).clicked() { self.settings.seed = seed; self.settings.random_seed = false; }
                     if let Some(take) = self.selected.and_then(|i| self.takes.get(i)).filter(|t| t.audition) {
                         if ui.add_enabled(self.job.is_none() && self.setup.is_none(), egui::Button::new("Lock voice")).clicked() {
@@ -1009,7 +1106,7 @@ impl App {
                     editor(ui, &mut self.settings.delivery, 3, "Emotion, pitch, pace, emphasis, breathing and acting direction");
                     ui.collapsing(if self.settings.reference.is_empty() { "Reference audio (optional)" } else { "Reference audio (attached)" }, |ui| {
                         picker(ui, "Reference WAV", &mut self.settings.reference, "wav");
-                        muted(ui, "Reference transcript (optional; enables continuation cloning)");
+                        muted(ui, "Clean speech, ideally 8–30 seconds. Transcript optional.");
                         editor(ui, &mut self.settings.reference_text, 2, "Words spoken in the reference");
                         if ui.small_button("Remove reference").clicked() {
                             self.settings.reference.clear();
@@ -1032,10 +1129,11 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_history();
         self.poll();
         self.poll_setup();
         let busy = self.job.is_some() || self.setup.is_some();
-        if busy || self.player.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused()) {
+        if busy || self.history.is_some() || self.player.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused()) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.header(ctx);
@@ -1243,19 +1341,56 @@ mod tests {
         writer.finalize().unwrap();
         assemble_speech(&parse_script("Hello.").unwrap(), &work, &output).unwrap();
         let mut take = Take::read(output.clone(), 42, 1.0).unwrap();
-        record_eos_status(&mut take, &work, 1);
+        record_eos_status(&mut take, &work, 1, false);
         assert_eq!(take.eos_diagnostics.as_deref(), Some(work.as_path()));
         assert!(source.is_file() && output.is_file());
         assert_eq!(fs::read(&source).unwrap(), fs::read(&output).unwrap());
         fs::write(work.join("engine.log"), "eos_accepted_at_patch\n").unwrap();
-        record_eos_status(&mut take, &work, 2);
+        record_eos_status(&mut take, &work, 2, false);
         assert_eq!(take.eos_diagnostics.as_deref(), Some(work.as_path()));
-        record_eos_status(&mut take, &work, 1);
+        record_eos_status(&mut take, &work, 1, false);
         assert!(take.eos_diagnostics.is_none());
         fs::remove_dir_all(work).unwrap();
     }
     #[test] fn audition_eos_blocks() {
         assert_eq!(eos_by_block("eos_accepted_at_patch\nvoxcpm2.toplu_coz.deferred\nvoxcpm2.toplu_coz.deferred\neos_accepted_at_patch\nvoxcpm2.toplu_coz.deferred", 3, false), vec![true,false,true]);
+    }
+    #[test] fn preview_volume_is_backward_compatible_and_bounded() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.volume, 1.0);
+        assert_eq!(playback_volume(-1.0), 0.0);
+        assert_eq!(playback_volume(2.0), 1.0);
+        assert_eq!(playback_volume(f32::NAN), 1.0);
+        assert_eq!(playback_volume(0.37), 0.37);
+    }
+    #[test] fn history_recovers_auditions_and_ignores_other_files() {
+        assert_eq!(history_identity(Path::new("take-123-42.audition-2.wav")), Some((123, 42, Some(2))));
+        assert_eq!(history_identity(Path::new("take-123-42.wav")), Some((123, 42, None)));
+        assert_eq!(history_identity(Path::new("take-123-42.audition-4.wav")), None);
+        assert_eq!(history_identity(Path::new("narration.wav")), None);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("phonthera-history-{}-{now}", std::process::id()));
+        fs::create_dir_all(dir.join("take-123-42.work")).unwrap();
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        for name in ["take-123-42.audition-2.wav", "take-124-43.wav", "other.wav"] {
+            let mut writer = hound::WavWriter::create(dir.join(name), spec).unwrap();
+            writer.write_sample(1000_i16).unwrap();
+            writer.finalize().unwrap();
+        }
+        let takes = recover_history(&dir);
+        assert_eq!(takes.len(), 2);
+        assert_eq!(takes[0].seed, 44);
+        assert!(takes[0].audition && takes[0].restored && takes[0].eos_diagnostics.is_some());
+        assert!(!takes[1].audition && takes[1].restored && takes[1].eos_diagnostics.is_none());
+        assert!(validate_reference(&takes[1].path).is_ok());
+        assert!(validate_reference(&dir.join("missing.wav")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn reference_and_engine_paths_are_absolute() {
+        let mut s = Settings::default();
+        s.reference = "takes/voice.wav".into();
+        s.resolve_paths().unwrap();
+        for p in [&s.engine, &s.base, &s.reference] { assert!(Path::new(p).is_absolute()); }
     }
     #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("work")); assert!(args.windows(2).any(|a| a[0]=="--backend" && a[1]=="cpu")); assert!(args.windows(2).any(|a| a[0]=="--model" && a[1]==s.base)); assert!(args.contains(&"--request-sequence".into())); }
     #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert_eq!(r["requests"][0]["text_chunk_size"],2048); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }

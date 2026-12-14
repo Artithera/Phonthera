@@ -5,7 +5,7 @@ use eframe::egui::{self, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver}},
@@ -264,9 +264,15 @@ fn render(settings: &AvatarSettings, image: &Path, audio: &Path, work: &Path, fl
     fs::create_dir(&frames).map_err(|e| e.to_string())?;
     let _ = tx.send(Event::Stage("Preparing portrait".into()));
     let scale = format!("scale={0}:{0}:force_original_aspect_ratio=decrease:force_divisible_by=2", settings.resolution);
-    run(Command::new(&encoder).args(["-nostdin", "-v", "error", "-y", "-i"]).arg(image)
-        .args(["-frames:v", "1", "-vf", &scale, "-pix_fmt", "rgb24"]).arg(&portrait),
-        work, "portrait", flag, false)?;
+    let mut prepare = Command::new(&encoder);
+    prepare.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(image);
+    if settings.green_screen {
+        // Flatten existing PNG alpha over green before inference; an opaque source is unchanged.
+        let graph = format!("[0:v]{scale},format=rgba,split[fg][base];[base]format=rgb24,drawbox=x=0:y=0:w=iw:h=ih:color=0x00ff00:t=fill[bg];[bg][fg]overlay=format=rgb,format=rgb24");
+        prepare.args(["-filter_complex", &graph]);
+    } else { prepare.args(["-vf", &scale]); }
+    prepare.args(["-frames:v", "1", "-pix_fmt", "rgb24"]).arg(&portrait);
+    run(&mut prepare, work, "portrait", flag, false)?;
     let dimensions = probe(&prober, &portrait, work, "portrait-probe", flag)?;
     let (w, h) = read_dimensions(&dimensions)?;
     let estimated_bytes = (seconds * 25.0).ceil() as u64 * u64::from(w) * u64::from(h) * 3;
@@ -444,7 +450,7 @@ impl AvatarState {
                 ui.add_enabled_ui(!busy && !speech_busy, |ui| {
                     section(ui, "Source");
                     file_picker(ui, "Reference portrait", &mut self.settings.image, &["jpg", "jpeg", "png", "webp"]);
-                    muted(ui, "Use a single frontal face with a closed mouth. For transparency, use a solid green backdrop.");
+                    muted(ui, "Use a single frontal face with a closed mouth. For transparency, use a solid green backdrop or transparent PNG.");
                     ui.checkbox(&mut self.settings.use_take, "Use selected Phonthera take");
                     if self.settings.use_take {
                         muted(ui, take.map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_else(|| "No take selected in Narration.".into()));
@@ -484,7 +490,7 @@ impl AvatarState {
                     });
                     if self.settings.format == Format::Gif { muted(ui, "GIF has no audio."); }
                     ui.add_enabled_ui(self.settings.format != Format::Mp4, |ui| {
-                        ui.checkbox(&mut self.settings.green_screen, "Key green background (transparent WebM/GIF)");
+                        ui.checkbox(&mut self.settings.green_screen, "Key background (transparent WebM/GIF)");
                         if self.settings.green_screen { ui.add(egui::Slider::new(&mut self.settings.key_similarity, 0.01..=0.4).text("Key tolerance")); }
                     });
                     if self.settings.format == Format::Mp4 && self.settings.green_screen { self.settings.green_screen = false; }

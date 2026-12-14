@@ -19,7 +19,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force portable | Out-Null
           Copy-Item target/release/phonthera.exe portable/Phonthera.exe
-          Copy-Item setup.ps1,README.md portable
+          Copy-Item setup.ps1,setup-avatar.ps1,README.md portable
       - uses: actions/upload-artifact@v4
         with:
           name: Phonthera-windows-x64

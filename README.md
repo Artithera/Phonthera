@@ -1,45 +1,33 @@
 # Phonthera
 
-Local voice design and cloning with a dark Rust/egui desktop interface and native VoxCPM2 GGUF inference. No Python, PyTorch, API key or CUDA Toolkit is needed to run a packaged release.
+Local VoxCPM2 voice design and cloning in a dark Rust desktop application. No Python, CUDA Toolkit, CMake, or API key required.
 
-## Portable Windows release
+## Windows
 
-Download `Phonthera-windows-x64-cuda.zip` from this project's GitHub Releases for supported NVIDIA GPUs (including GTX 1070), or use the `vulkan` or `cpu` variant. Extract the entire archive into a writable directory, launch `Phonthera.exe`, and click **Download engine and models** when prompted. The engine is already bundled; only model weights are downloaded. Keep `setup.ps1` and the `backend/` directory alongside the executable. Generation is offline after setup.
+Download Phonthera-windows-x64.zip from Releases, extract it, and launch Phonthera.exe. Click **Download engine and models**. On first setup, Phonthera downloads the pinned audio.cpp-based v0.3.2 engine, its runtime libraries if needed, and a single compatible VoxCPM2 Q8_0 GGUF (2.96 GB). The CUDA engine archive is 129 MB; separate NVIDIA CUDA 12.8 runtime downloads are approximately 720 MB. Downloads are verified against pinned SHA-256 digests and cached. Subsequent use is local and offline.
 
-The CUDA variant bundles CUDA 12.9 redistributable DLLs and includes SM 6.1 device code. A suitable NVIDIA driver is still required; Vulkan needs a Vulkan-capable driver. CPU has no GPU requirement. The release build has not been validated on a physical Pascal GPU yet.
-
-## Updating an existing source checkout
-
-Extract the update archive into your existing Phonthera project root, overwriting the files. Do not remove your existing `models/` or `takes/`. Commit and push to your GitHub repository. The **Portable Windows release** workflow runs when a version tag is pushed, or can be run manually from Actions with a new version tag. It compiles the backend in CI, builds the Rust app, and publishes the portable ZIP and backend-only ZIP for CUDA, Vulkan and CPU, with SHA-256 sidecars. Use a public GitHub repository for unauthenticated release downloads. Private repositories can use locally downloaded backend archives.
-
-From Git Bash/UCRT64, after committing the patch to a configured GitHub repository:
+From an existing source checkout (Git Bash/UCRT64):
 
 ```bash
-git push origin HEAD
-git tag v0.1.1
-git push origin v0.1.1
+git pull origin main
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./setup.ps1 -Backend CUDA &&
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./build.ps1 &&
+./Phonthera.exe
 ```
 
-Once the workflow has published the release, download the portable CUDA archive from Releases. No local compilation is needed. If using the existing source tree instead, install just the prebuilt inference engine and model files:
+Only the optional local Rust build requires a compiler. You can instead download the Phonthera-windows-x64 artifact from a successful Windows build in GitHub Actions and extract it into the project directory. Setup accepts -Backend Auto, CUDA, Vulkan, or CPU; -SkipModels and -SkipBackend are also available. Auto recognizes supported NVIDIA GPUs (including Pascal SM 6.1); otherwise it chooses Vulkan on a recognized display adapter, or CPU. Vulkan/CPU use the compatible x64 Vulkan package. The upstream CUDA package was tested on a GTX 1050 Ti; Phonthera itself still requires an end-to-end GPU test. A compatible NVIDIA driver or Vulkan driver is required; some systems may require the Microsoft Visual C++ redistributable.
 
-```bash
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./setup.ps1 -Backend CUDA
-```
+Existing split BaseLM/Acoustic GGUFs from the previous backend are incompatible with audio.cpp. They are left untouched; setup downloads the single-file GGUF instead. Existing narration, voice descriptions, reference paths and takes are retained. Reference cloning also requires the transcript of the authorized reference audio. Unsupported temperature and GPU layer controls have been removed; the engine manages memory internally. Each take launches an engine session. Use 16 diffusion steps and CFG 2.0 as a starting point.
 
-Setup detects the GitHub origin by default, or accepts `-Repository OWNER/REPO`, `-ReleaseTag v0.1.1`, or `-BackendZip PATH` (a backend-only archive from a trusted release). `-Backend Auto` selects CUDA on recognized NVIDIA architectures when `nvidia-smi` is available, otherwise CPU; Vulkan is an explicit alternative. `-SkipModels` retains the current weights; `-SkipBackend` downloads models only. If a matching backend is already installed, setup reuses it. A local source build of the Rust GUI remains optional via `build.ps1` and requires Rust and a Windows linker, not a CUDA SDK.
+## Releases
 
-## Using Phonthera
+GitHub Actions builds Rust only. A version tag or manual release workflow produces a small portable frontend ZIP, not a compiler or CUDA bundle. The app retrieves the same verified engine and model on demand. No native inference source is built in CI.
 
-- Enter narration and an unrestricted natural-language voice description. The AnimeHub example remains the default.
-- Optionally supply an authorized reference WAV for cloning.
-- Start with 10 diffusion steps, CFG 2.0 and GPU layers -1. Reduce layers or select CPU only if VRAM is insufficient. Use the CPU release if the CUDA backend cannot initialize.
-- Preview, export WAV and reuse seeds. Each generation launches a fresh engine process; persistent GPU residency is not implemented.
-- Model downloads are resumable and existing completed files are retained.
+## Upstream
 
-## Sources
-
-- CLI: https://github.com/tc-mb/llama.cpp-omni/blob/master/tools/omni/voxcpm2/README.md
-- GGUF weights (pinned revision): https://huggingface.co/DennisHuang648/VoxCPM2-GGUF/tree/f0471be7aaad1399cac7978909fcc40d96e017d3
+- Engine distribution: https://github.com/alexturkey/voxcpm2-turkce-ses-tasarimi/releases/tag/v0.3.2
+- Engine source: https://github.com/0xShug0/audio.cpp/tree/v0.7.2
+- Model: https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/661a224e9d9adbd49c01626f85e426f5f425d771
 - Official model: https://huggingface.co/OpenBMB/VoxCPM2
 
-Release CI records the upstream commit and bundles its license. The update ZIP contains source changes only, not binaries. The workflow must complete successfully before its new release download URLs will exist. Windows builds, first-launch setup and end-to-end synthesis have not been tested in the authoring environment.
+The upstream archive includes its licenses. Setup retrieves NVIDIA redistributable runtime files from NVIDIA directly. No third-party engine binaries are committed to the repository.

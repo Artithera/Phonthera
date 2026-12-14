@@ -2,18 +2,10 @@ name: Portable Windows release
 on:
   push:
     tags: ['v*']
-    branches: [main]
-    paths:
-      - 'scripts/package-backend.ps1'
-      - '.github/workflows/release.yml'
-      - 'src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'setup.ps1'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. v0.1.1); must not already contain these assets'
+        description: 'New version tag'
         required: true
         type: string
 permissions:
@@ -21,44 +13,27 @@ permissions:
 jobs:
   package:
     runs-on: windows-2022
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [CUDA, CPU, Vulkan]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install CUDA for CI only
-        if: matrix.backend == 'CUDA'
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: '12.9.1'
-          method: local
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvrtc", "nvrtc_dev", "visual_studio_integration"]'
-      - name: Install Vulkan SDK for CI only
-        if: matrix.backend == 'Vulkan'
-        shell: pwsh
-        run: |
-          choco install vulkan-sdk -y --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK installation failed.' }
-          $sdk = Get-ChildItem 'C:\VulkanSDK' -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-          if (-not $sdk) { throw 'Vulkan SDK not found.' }
-          "VULKAN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
-          "$($sdk.FullName)\Bin" >> $env:GITHUB_PATH
-      - run: cargo test
-      - run: cargo build --release
+      - run: cargo test --locked
+      - run: cargo build --release --locked
       - shell: pwsh
-        run: ./scripts/package-backend.ps1 -Backend ${{ matrix.backend }}
+        run: |
+          New-Item -ItemType Directory -Force dist/stage | Out-Null
+          Copy-Item target/release/phonthera.exe dist/stage/Phonthera.exe
+          Copy-Item setup.ps1,README.md dist/stage
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/Phonthera-windows-x64.zip
+          (Get-FileHash dist/Phonthera-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content dist/Phonthera-windows-x64.zip.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: portable-${{ matrix.backend }}
+          name: portable-windows
           path: |
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: package
     runs-on: ubuntu-latest
     permissions:
@@ -67,8 +42,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: portable-*
-          merge-multiple: true
+          name: portable-windows
           path: dist
       - name: Publish release
         env:

@@ -2346,6 +2346,7 @@ dependencies = [
  "rfd",
  "rodio",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

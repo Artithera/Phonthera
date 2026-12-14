@@ -4,3 +4,8 @@
 /models/
 /takes/
 /Phonthera.exe
+/downloads/
+/.backend-stage-*/
+/backend.old-*/
+/dist/
+/portable/

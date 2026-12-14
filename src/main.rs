@@ -14,22 +14,22 @@ const ACCENT: Color32 = Color32::from_rgb(104, 205, 175);
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
-    engine: String, base: String, acoustic: String, text: String, voice: String,
-    reference: String, cpu: bool, gpu_layers: i32, steps: u32, cfg: f32,
-    temperature: f32, seed: u32, random_seed: bool, max_steps: u32,
+    engine: String, base: String, text: String, voice: String,
+    reference: String, reference_text: String, cpu: bool, steps: u32, cfg: f32,
+    seed: u32, random_seed: bool, max_steps: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { engine: "backend/voxcpm2-cli.exe".into(), base: "models/VoxCPM2-BaseLM-Q8_0.gguf".into(), acoustic: "models/VoxCPM2-Acoustic-F16.gguf".into(), text: SCRIPT.into(), voice: VOICE.into(), reference: String::new(), cpu: false, gpu_layers: -1, steps: 10, cfg: 2.0, temperature: 1.0, seed: 42, random_seed: true, max_steps: 200 }
+        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: SCRIPT.into(), voice: VOICE.into(), reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0 }
     }
 }
 impl Settings {
     fn validate(&self) -> Result<(), String> {
         if self.text.trim().is_empty() { return Err("Enter narration text.".into()); }
-        for (name, path) in [("Inference executable", &self.engine), ("BaseLM GGUF", &self.base), ("Acoustic GGUF", &self.acoustic)] {
+        for (name, path) in [("Inference executable", &self.engine), ("VoxCPM2 GGUF", &self.base)] {
             if !Path::new(path).is_file() { return Err(format!("{name} not found: {path}")); }
         }
-        if !self.reference.is_empty() && !Path::new(&self.reference).is_file() { return Err("Reference WAV not found.".into()); }
+        if !self.reference.trim().is_empty() { if !Path::new(&self.reference).is_file() { return Err("Reference WAV not found.".into()); } if self.reference_text.trim().is_empty() { return Err("Enter the exact transcript of the reference WAV.".into()); } }
         if self.voice.contains('(') || self.voice.contains(')') { return Err("Remove parentheses from the voice description; they are reserved by VoxCPM2.".into()); }
         Ok(())
     }
@@ -37,12 +37,23 @@ impl Settings {
         let voice = self.voice.trim();
         if voice.is_empty() { self.text.trim().to_owned() } else { format!("({voice}){}", self.text.trim()) }
     }
-    fn args(&self, output: &Path, seed: u32) -> Vec<String> {
-        let mut args = vec!["-t".into(), self.prompt(), "-o".into(), output.to_string_lossy().into_owned(), "--timesteps".into(), self.steps.to_string(), "--cfg".into(), self.cfg.to_string(), "--temperature".into(), self.temperature.to_string(), "--seed".into(), seed.to_string(), "--steps".into(), self.max_steps.to_string()];
-        if self.cpu { args.push("--cpu".into()); } else { args.extend(["--n-gpu-layers".into(), self.gpu_layers.to_string()]); }
-        if !self.reference.trim().is_empty() { args.extend(["-r".into(), self.reference.clone()]); }
-        args.extend([self.base.clone(), self.acoustic.clone()]);
-        args
+    fn backend(&self) -> &'static str {
+        if self.cpu { return "cpu"; }
+        if fs::read_to_string(Path::new(&self.engine).parent().unwrap_or(Path::new("backend")).join("backend-kind.txt")).is_ok_and(|s| s.trim() == "vulkan") { "vulkan" } else { "cuda" }
+    }
+    fn request(&self, seed: u32) -> serde_json::Value {
+        let text = self.prompt();
+        let limit = if self.max_steps == 0 { (80 + text.chars().count() * 12 / 10).min(2000) as u32 } else { self.max_steps };
+        let mut request = serde_json::json!({"id":"speech","text":text,"seed":seed,"num_inference_steps":self.steps,"guidance_scale":self.cfg,"text_chunk_size":200,"max_tokens":limit});
+        if !self.reference.trim().is_empty() {
+            request["audio"] = serde_json::json!(self.reference);
+            request["voice_ref"] = serde_json::json!(self.reference);
+            request["reference_text"] = serde_json::json!(self.reference_text.trim());
+        }
+        serde_json::json!({"requests":[request]})
+    }
+    fn args(&self, work: &Path) -> Vec<String> {
+        vec!["--model".into(),self.base.clone(),"--task".into(),"tts".into(),"--backend".into(),self.backend().into(),"--threads".into(),"4".into(),"--request-sequence".into(),work.join("request.json").to_string_lossy().into_owned(),"--session-option".into(),"voxcpm2.audiovae_encoder_sample_capacity=576000".into(),"--out-dir".into(),work.join("out").to_string_lossy().into_owned(),"--batch-manifest-out".into(),work.join("manifest.json").to_string_lossy().into_owned(),"--log".into(),"--log-file".into(),work.join("engine.log").to_string_lossy().into_owned(),"--metrics".into()]
     }
 }
 
@@ -73,16 +84,25 @@ fn stop(child: &mut Child) { let _ = child.kill(); let _ = child.wait(); }
 fn launch(settings: Settings, output: PathBuf, seed: u32) -> Job {
     let (tx, rx) = mpsc::channel(); let (cancel, cancel_rx) = mpsc::channel(); let started = Instant::now();
     let worker = thread::spawn(move || {
+        let work = output.with_extension("work");
+        if let Err(e) = fs::create_dir(&work).and_then(|_| fs::write(work.join("request.json"), settings.request(seed).to_string())) {
+            let _ = fs::remove_dir_all(&work);
+            let _ = tx.send(Event::Done(Err(format!("Could not prepare inference: {e}")))); return;
+        }
         let mut command = Command::new(&settings.engine);
-        command.args(settings.args(&output, seed)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.args(settings.args(&work)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (key,value) in [("VOXCPM2_KV_CAPACITY","auto"),("VOXCPM2_AUDIOVAE_CPU","1"),("VOXCPM2_AUDIOVAE_THREADS","6"),("VOXCPM2_AUDIOVAE_GPU_CHUNK",if settings.backend()=="vulkan" {"5"} else {"10"}),("VOXCPM2_TOPLU_COZ","1"),("VOXCPM2_PROBE_EOS_CONFIRMATIONS","2"),("VOXCPM2_PROBE_POSITION_CONSENSUS","8"),("VOXCPM2_PROBE_ACOUSTIC_RESCUE","1"),("VOXCPM2_PROBE_HOLD_UNTIL","0"),("VOXCPM2_PROBE_DISABLE_EOS","0"),("VOXCPM2_PROBE_FULL_TRACE","0")] { command.env(key,value); }
+        command.env("VOXCPM2_PROBE_PCM_DIR",&work).env("VOXCPM2_PROMPT_CACHE_DIR",work.join("cache"));
         #[cfg(windows)] command.creation_flags(0x08000000);
-        let mut child = match command.spawn() { Ok(c) => c, Err(e) => { let _ = tx.send(Event::Done(Err(format!("Could not start inference: {e}")))); return; } };
+        let mut child = match command.spawn() { Ok(c) => c, Err(e) => { let _ = fs::remove_dir_all(&work); let _ = tx.send(Event::Done(Err(format!("Could not start inference: {e}")))); return; } };
         let stdout = relay(child.stdout.take().unwrap(), tx.clone()); let stderr = relay(child.stderr.take().unwrap(), tx.clone());
         let result = loop {
             if !matches!(cancel_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) { stop(&mut child); break None; }
-            match child.try_wait() { Ok(Some(status)) => break Some(if status.success() { Take::read(output.clone(), seed, started.elapsed().as_secs_f32()) } else { Err(format!("Inference exited with {status}. See the engine log.")) }), Ok(None) => thread::sleep(Duration::from_millis(80)), Err(e) => { stop(&mut child); break Some(Err(e.to_string())); } }
+            match child.try_wait() { Ok(Some(status)) => break Some(if status.success() { fs::rename(work.join("out/speech.wav"), &output).map_err(|e| format!("Engine did not produce speech.wav: {e}")).and_then(|_| Take::read(output.clone(), seed, started.elapsed().as_secs_f32())) } else { Err(format!("Inference exited with {status}. See the engine log.")) }), Ok(None) => thread::sleep(Duration::from_millis(80)), Err(e) => { stop(&mut child); break Some(Err(e.to_string())); } }
         };
         let _ = stdout.join(); let _ = stderr.join();
+        if let Ok(log) = fs::read_to_string(work.join("engine.log")) { if !log.contains("eos_accepted_at_patch") && matches!(&result, Some(Ok(_))) { let _ = tx.send(Event::Log("Warning: engine did not report a confirmed end of speech; audio may be truncated.".into())); } }
+        let _ = fs::remove_dir_all(&work);
         match result { Some(Ok(take)) => { let _ = tx.send(Event::Done(Ok(take))); }, Some(Err(e)) => { let _ = fs::remove_file(output); let _ = tx.send(Event::Done(Err(e))); }, None => { let _ = fs::remove_file(output); let _ = tx.send(Event::Cancelled); } }
     });
     Job { rx, cancel, started, worker: Some(worker) }
@@ -111,18 +131,20 @@ impl App {
         style.spacing.button_padding = Vec2::new(12.0, 7.0);
         cc.egui_ctx.set_style(style);
         let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
-        if settings.engine == Settings::default().engine && fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
+        if settings.engine == "backend/voxcpm2-cli.exe" { settings.engine = Settings::default().engine; }
+        if settings.base == "models/VoxCPM2-BaseLM-Q8_0.gguf" { settings.base = Settings::default().base; }
+        if fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
         Self { settings, setup: None, job: None, takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false }
     }
     fn setup_needed(&self) -> bool {
         let defaults = Settings::default();
-        self.settings.engine == defaults.engine && self.settings.base == defaults.base && self.settings.acoustic == defaults.acoustic && [&defaults.engine, &defaults.base, &defaults.acoustic].iter().any(|p| !Path::new(p.as_str()).is_file())
+        self.settings.engine == defaults.engine && self.settings.base == defaults.base && [&defaults.engine, &defaults.base].iter().any(|p| !Path::new(p.as_str()).is_file())
     }
     fn start_setup(&mut self) {
         #[cfg(windows)] {
             let mut command = Command::new("powershell.exe");
             command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "setup.ps1"]);
-            if Path::new(&self.settings.engine).is_file() { command.arg("-SkipBackend"); }
+            if self.settings.cpu { command.args(["-Backend","CPU"]); }
             command.creation_flags(0x00000010); // New console for download progress.
             match command.spawn() { Ok(child) => { self.setup = Some(child); self.message = "Downloading local engine and models. See the setup window.".into(); }, Err(e) => self.message = format!("Could not start setup: {e}") }
         }
@@ -192,20 +214,19 @@ impl eframe::App for App {
             egui::Grid::new("parameters").num_columns(2).show(ui, |ui| {
                 slider(ui,"Diffusion steps",egui::DragValue::new(&mut self.settings.steps).range(4..=30));
                 slider(ui,"CFG",egui::DragValue::new(&mut self.settings.cfg).range(1.0..=3.0).speed(0.05));
-                slider(ui,"Temperature",egui::DragValue::new(&mut self.settings.temperature).range(0.1..=2.0).speed(0.05));
-                slider(ui,"Max decode steps",egui::DragValue::new(&mut self.settings.max_steps).range(15..=2000));
+                slider(ui,"Max tokens (0 = auto)",egui::DragValue::new(&mut self.settings.max_steps).range(0..=2000));
                 slider(ui,"Random seed",egui::Checkbox::without_text(&mut self.settings.random_seed));
                 ui.label("Seed"); ui.add_enabled(!self.settings.random_seed,egui::DragValue::new(&mut self.settings.seed).range(0..=i32::MAX as u32)); ui.end_row();
-            }); ui.separator(); ui.heading("Engine"); ui.radio_value(&mut self.settings.cpu,false,"GPU offload"); ui.radio_value(&mut self.settings.cpu,true,"CPU only"); if !self.settings.cpu { ui.horizontal(|ui| { ui.label("GPU layers (-1 = all)"); ui.add(egui::DragValue::new(&mut self.settings.gpu_layers).range(-1..=28)); }); }
-            picker(ui,"CLI executable", &mut self.settings.engine,"exe"); picker(ui,"BaseLM GGUF", &mut self.settings.base,"gguf"); picker(ui,"Acoustic GGUF", &mut self.settings.acoustic,"gguf");
-            ui.hyperlink_to("Backend setup", "https://github.com/tc-mb/llama.cpp-omni/blob/master/tools/omni/voxcpm2/README.md"); ui.hyperlink_to("Model weights", "https://huggingface.co/DennisHuang648/VoxCPM2-GGUF");
+            }); ui.separator(); ui.heading("Engine"); ui.radio_value(&mut self.settings.cpu,false,"GPU offload"); ui.radio_value(&mut self.settings.cpu,true,"CPU only"); 
+            picker(ui,"CLI executable", &mut self.settings.engine,"exe"); picker(ui,"VoxCPM2 GGUF", &mut self.settings.base,"gguf");
+            ui.hyperlink_to("Backend setup", "https://github.com/alexturkey/voxcpm2-turkce-ses-tasarimi/releases/tag/v0.3.2"); ui.hyperlink_to("Model weights", "https://huggingface.co/audio-cpp/audio.cpp-gguf");
         }); }); });
         egui::CentralPanel::default().show(ctx, |ui| { egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Narration"); ui.add_enabled_ui(!busy, |ui| {
                 ui.add(egui::TextEdit::multiline(&mut self.settings.text).desired_width(f32::INFINITY).desired_rows(8).hint_text("Text to synthesize"));
-                ui.horizontal(|ui| { ui.heading("Voice design"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.small_button("AnimeHub preset").clicked() { self.settings.text = SCRIPT.into(); self.settings.voice = VOICE.into(); self.settings.reference.clear(); } }); });
+                ui.horizontal(|ui| { ui.heading("Voice design"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.small_button("AnimeHub preset").clicked() { self.settings.text = SCRIPT.into(); self.settings.voice = VOICE.into(); self.settings.reference.clear(); self.settings.reference_text.clear(); } }); });
                 ui.add(egui::TextEdit::multiline(&mut self.settings.voice).desired_width(f32::INFINITY).desired_rows(4).hint_text("Describe the voice and delivery in natural language"));
-                ui.collapsing("Reference audio (optional)", |ui| { picker(ui,"Reference WAV",&mut self.settings.reference,"wav"); if ui.small_button("Clear reference").clicked() { self.settings.reference.clear(); } });
+                ui.collapsing("Reference audio (optional)", |ui| { picker(ui,"Reference WAV",&mut self.settings.reference,"wav"); ui.label("Reference transcript"); ui.add(egui::TextEdit::multiline(&mut self.settings.reference_text).desired_width(f32::INFINITY).desired_rows(2)); if ui.small_button("Clear reference").clicked() { self.settings.reference.clear(); self.settings.reference_text.clear(); } });
             });
             ui.horizontal(|ui| { if self.setup.is_some() { ui.spinner(); ui.label("Downloading local assets"); } else if !busy && self.setup_needed() && Path::new("setup.ps1").is_file() { if ui.button("Download engine and models").clicked() { self.start_setup(); } } else if busy { ui.spinner(); ui.label(format!("{:.1}s elapsed", self.job.as_ref().unwrap().started.elapsed().as_secs_f32())); if ui.add_enabled(!self.cancelling,egui::Button::new(if self.cancelling {"Cancelling"} else {"Cancel"})).clicked() { let _ = self.job.as_ref().unwrap().cancel.send(()); self.cancelling = true; } } else { if ui.add(egui::Button::new(RichText::new("Generate speech").color(Color32::from_rgb(10,25,20)).strong()).fill(ACCENT)).clicked() { self.generate(); } } ui.label(format!("{} characters", self.settings.text.chars().count())); });
             if !self.message.is_empty() { ui.label(&self.message); }
@@ -228,6 +249,7 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
     #[test] fn native_prompt() { let mut s=Settings::default(); s.voice="Dry sarcasm".into(); s.text="Hello.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello."); s.voice.clear(); assert_eq!(s.prompt(),"Hello."); }
-    #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("test.wav"),123); assert!(args.contains(&"--cpu".into())); assert!(!args.contains(&"--n-gpu-layers".into())); assert_eq!(args[args.len()-2],s.base); assert_eq!(args[args.len()-1],s.acoustic); }
-    #[test] fn gpu_arguments() { let s=Settings::default(); let args=s.args(Path::new("test.wav"),123); assert!(args.windows(2).any(|a| a[0]=="--n-gpu-layers" && a[1]=="-1")); }
+    #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("work")); assert!(args.windows(2).any(|a| a[0]=="--backend" && a[1]=="cpu")); assert!(args.windows(2).any(|a| a[0]=="--model" && a[1]==s.base)); assert!(args.contains(&"--request-sequence".into())); }
+    #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }
+    #[test] fn clone_request() { let mut s=Settings::default(); s.reference="ref.wav".into(); s.reference_text="Reference words.".into(); let r=s.request(42); assert_eq!(r["requests"][0]["audio"],"ref.wav"); assert_eq!(r["requests"][0]["voice_ref"],"ref.wav"); assert_eq!(r["requests"][0]["reference_text"],"Reference words."); }
 }

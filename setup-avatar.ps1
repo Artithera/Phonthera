@@ -80,7 +80,7 @@ if (Test-Path -LiteralPath $lockPath) {
     $info = Invoke-RestMethod "$repo/revision/main"
     $revision = [string]$info.sha
     if ($revision -notmatch '^[a-f0-9]{40}$') { throw 'Invalid model revision.' }
-    $entries = @(Invoke-RestMethod "$repo/tree/$revision")
+    $entries = Invoke-RestMethod "$repo/tree/$revision"
     $entry = @($entries | Where-Object { $_.path -eq $name -and $_.type -eq 'file' })
     if ($entry.Count -ne 1 -or $entry[0].lfs.oid -notmatch '^[a-f0-9]{64}$') { throw 'Model LFS SHA-256 not available.' }
     $lock = @{ revision=$revision; sha256=[string]$entry[0].lfs.oid }

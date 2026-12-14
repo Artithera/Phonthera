@@ -284,14 +284,14 @@ fn history_identity(path: &Path) -> Option<(u128, u32, Option<usize>)> {
     Some((time, seed, audition))
 }
 
-fn recover_history(directory: &Path) -> Vec<Take> {
+fn recover_history(directory: &Path, before: u128) -> Vec<Take> {
     let Ok(entries) = fs::read_dir(directory) else { return Vec::new(); };
     let mut candidates: Vec<_> = entries.filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| {
             let path = entry.path();
             let (time, seed, audition) = history_identity(&path)?;
-            Some((time, seed, audition, path))
+            (time < before).then_some((time, seed, audition, path))
         }).collect();
     candidates.sort_unstable_by_key(|(time, seed, audition, _)| (*time, *seed, *audition));
     let skip = candidates.len().saturating_sub(HISTORY_LIMIT);
@@ -620,9 +620,10 @@ impl App {
         if first_launch && fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
         settings.volume = playback_volume(settings.volume);
         let (tx, history) = mpsc::channel();
+        let startup_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         thread::spawn(move || {
             let directory = std::path::absolute("takes").unwrap_or_else(|_| PathBuf::from("takes"));
-            let _ = tx.send(recover_history(&directory));
+            let _ = tx.send(recover_history(&directory, startup_time));
         });
         Self { settings, setup: None, job: None, history: Some(history), takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false, wait_seconds: 3.0 }
     }
@@ -1035,7 +1036,7 @@ impl App {
             };
             ui.horizontal(|ui| {
                 muted(ui, "Volume");
-                if ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).step_by(0.01).custom_formatter(|value, _| format!("{:.0}%", value * 100.0)).custom_parser(|text| text.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0))).changed() {
+                if ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).step_by(0.01).custom_formatter(|value, _| format!("{:.0}%", value * 100.0)).custom_parser(|text| text.trim().trim_end_matches('%').trim().parse::<f64>().ok().filter(|value| value.is_finite()).map(|value| value / 100.0))).changed() {
                     if let Some(player) = &self.player { player.sink.set_volume(playback_volume(self.settings.volume)); }
                 }
             });
@@ -1377,7 +1378,8 @@ mod tests {
             writer.write_sample(1000_i16).unwrap();
             writer.finalize().unwrap();
         }
-        let takes = recover_history(&dir);
+        assert_eq!(recover_history(&dir, 124).len(), 1);
+        let takes = recover_history(&dir, u128::MAX);
         assert_eq!(takes.len(), 2);
         assert_eq!(takes[0].seed, 44);
         assert!(takes[0].audition && takes[0].restored && takes[0].eos_diagnostics.is_some());
@@ -1385,6 +1387,10 @@ mod tests {
         assert!(validate_reference(&takes[1].path).is_ok());
         assert!(validate_reference(&dir.join("missing.wav")).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn completion_requires_each_speech_block() {
+        let repeated = "eos_accepted_at_patch\neos_accepted_at_patch\nvoxcpm2.toplu_coz.deferred\nvoxcpm2.toplu_coz.deferred";
+        assert_eq!(eos_by_block(repeated, 2, false), vec![true, false]);
     }
     #[test] fn reference_and_engine_paths_are_absolute() {
         let mut s = Settings::default();

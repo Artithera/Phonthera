@@ -44,7 +44,7 @@ const DELIVERY_PRESETS: &[(&str, &str)] = &[
     ("Deadpan", "Dry, understated delivery with restrained emotion and deliberate timing."),
 ];
 const VOCAL_TAGS: &[(&str, &str, &str)] = &[
-    ("Sigh", "[sigh]", "Experimental sigh cue; the model may ignore or read this aloud"),
+    ("Sigh", "[sigh]", "Experimental sigh cue; prolonged near-silent pauses are shortened automatically"),
     ("Laugh", "[laughing]", "Experimental laughter cue"),
     ("Hesitate", "[Uhm]", "Experimental hesitation cue"),
     ("Shush", "[Shh]", "Experimental shushing cue"),
@@ -324,10 +324,76 @@ fn assemble_speech(parts: &[ScriptPart], work: &Path, output: &Path) -> Result<(
     assemble_speech_cancellable(parts, work, output, &AtomicBool::new(false))
 }
 
+// Only compact very quiet, unusually long pauses in sigh-tagged speech.
+// Keep both sides of an interior gap so breaths and articulation are not clipped.
+const QUIET_WINDOW: usize = (SAMPLE_RATE / 100) as usize; // 10 ms
+const QUIET_PEAK: f32 = 0.0005; // approximately -66 dBFS
+const MIN_QUIET_GAP: usize = (SAMPLE_RATE as usize * 650) / 1000;
+const KEEP_QUIET_EDGE: usize = (SAMPLE_RATE as usize * 150) / 1000;
+
+fn has_sigh_cue(speech: &str) -> bool {
+    speech.split('[').skip(1).any(|part| part.split_once(']')
+        .is_some_and(|(tag, _)| tag.trim().eq_ignore_ascii_case("sigh")))
+}
+
+fn find_quiet_cuts(
+    samples: impl Iterator<Item = Result<f32, String>>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let mut cuts = Vec::new();
+    let mut quiet_start = None;
+    let mut peak = 0.0_f32;
+    for (i, sample) in samples.enumerate() {
+        if i % 8192 == 0 { check_cancelled(cancelled)?; }
+        let sample = sample?;
+        if !sample.is_finite() { return Err("Invalid generated audio sample.".into()); }
+        peak = peak.max(sample.abs());
+        if (i + 1) % QUIET_WINDOW != 0 { continue; }
+        let start = i + 1 - QUIET_WINDOW;
+        if peak <= QUIET_PEAK {
+            quiet_start.get_or_insert(start);
+        } else if let Some(quiet) = quiet_start.take() {
+            if start - quiet >= MIN_QUIET_GAP {
+                let left = if quiet == 0 { 0 } else { quiet + KEEP_QUIET_EDGE };
+                let right = start - KEEP_QUIET_EDGE;
+                if right > left { cuts.push(left..right); }
+            }
+        }
+        peak = 0.0;
+    }
+    // Do not shorten trailing silence: only gaps followed by audible audio.
+    Ok(cuts)
+}
+
+fn sigh_pause_cuts(path: &Path, cancelled: &AtomicBool) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let mut reader = hound::WavReader::open(path).map_err(|e| e.to_string())?;
+    let spec = reader.spec();
+    if spec.channels != 1 || spec.sample_rate != SAMPLE_RATE || reader.len() == 0 {
+        return Err("Expected nonempty 48 kHz mono WAV output.".into());
+    }
+    match spec.sample_format {
+        hound::SampleFormat::Float => find_quiet_cuts(reader.samples::<f32>().map(|s| s.map_err(|e| e.to_string())), cancelled),
+        hound::SampleFormat::Int => {
+            let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1);
+            find_quiet_cuts(reader.samples::<i32>().map(|s| s.map(|v| v as f32 / scale).map_err(|e| e.to_string())), cancelled)
+        }
+    }
+}
+
 fn assemble_speech_cancellable(parts: &[ScriptPart], work: &Path, output: &Path, cancelled: &AtomicBool) -> Result<(), String> {
     check_cancelled(cancelled)?;
-    if matches!(parts, [ScriptPart::Speech(_)]) {
-        // Preserve the exact original WAV, including its sample representation.
+    let mut cuts_by_segment = Vec::new();
+    for (index, speech) in parts.iter().filter_map(|part| match part {
+        ScriptPart::Speech(speech) => Some(speech), ScriptPart::Wait(_) => None,
+    }).enumerate() {
+        check_cancelled(cancelled)?;
+        let cuts = if has_sigh_cue(speech) {
+            sigh_pause_cuts(&work.join("out").join(format!("{}.wav", speech_id(index))), cancelled)?
+        } else { Vec::new() };
+        cuts_by_segment.push(cuts);
+    }
+    if matches!(parts, [ScriptPart::Speech(_)]) && cuts_by_segment[0].is_empty() {
+        // Preserve the exact original WAV when no timing correction is needed.
         return fs::copy(work.join("out/speech.wav"), output).map(|_| ()).map_err(|e| format!("Could not copy speech.wav: {e}"));
     }
     let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
@@ -356,9 +422,13 @@ fn assemble_speech_cancellable(parts: &[ScriptPart], work: &Path, output: &Path,
                 }
                 let length = reader.len() as usize;
                 let fade = |i: usize| (i.min(length.saturating_sub(1 + i)) as f32 / 240.0).min(1.0);
+                let cuts = &cuts_by_segment[index];
+                let mut cut_index = 0;
                 let mut write = |i: usize, sample: f32| -> Result<(), String> {
                     if i % 8192 == 0 { check_cancelled(cancelled)?; }
                     if !sample.is_finite() { return Err("Invalid generated audio sample.".into()); }
+                    while cut_index < cuts.len() && i >= cuts[cut_index].end { cut_index += 1; }
+                    if cut_index < cuts.len() && cuts[cut_index].contains(&i) { return Ok(()); }
                     let pcm = (sample.clamp(-1.0, 1.0) * fade(i) * 32767.0).round() as i16;
                     writer.write_sample(pcm).map_err(|e| e.to_string())
                 };
@@ -1447,6 +1517,48 @@ mod tests {
         assert!(s.request(42)["requests"][0]["text"].as_str().unwrap().contains("Angry restrained"));
         let defaults: Settings = serde_json::from_str("{}").unwrap();
         assert!(!defaults.continuation);
+    }
+    #[test] fn sigh_pause_compaction_preserves_quiet_breaths_and_normal_gaps() {
+        let rate = SAMPLE_RATE as usize;
+        let mut samples = vec![0.0; rate];
+        samples.extend(vec![0.1; rate / 2]);
+        samples.extend(vec![0.0; rate]);
+        // A quiet but audible breath must not be treated as silence.
+        samples.extend(vec![0.001; rate]);
+        samples.extend(vec![0.0; rate / 4]);
+        samples.extend(vec![0.1; rate / 2]);
+        samples.extend(vec![0.0; rate]);
+        let cuts = find_quiet_cuts(samples.into_iter().map(Ok), &AtomicBool::new(false)).unwrap();
+        assert_eq!(cuts, vec![0..(rate - KEEP_QUIET_EDGE), (rate * 3 / 2 + KEEP_QUIET_EDGE)..(rate * 5 / 2 - KEEP_QUIET_EDGE)]);
+        assert!(has_sigh_cue("Hello. [Sigh] Really?"));
+        assert!(has_sigh_cue("[sigh] Hello."));
+        assert!(!has_sigh_cue("She sighs."));
+        assert!(!has_sigh_cue("[wait 1s] Hello."));
+    }
+    #[test] fn sigh_pause_assembly_preserves_explicit_waits() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let work = std::env::temp_dir().join(format!("phonthera-sigh-{}-{now}", std::process::id()));
+        fs::create_dir_all(work.join("out")).unwrap();
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let rate = SAMPLE_RATE as usize;
+        for index in 0..2 {
+            let mut writer = hound::WavWriter::create(work.join("out").join(format!("{}.wav", speech_id(index))), spec).unwrap();
+            for _ in 0..rate / 2 { writer.write_sample(1000_i16).unwrap(); }
+            for _ in 0..rate { writer.write_sample(0_i16).unwrap(); }
+            for _ in 0..rate / 2 { writer.write_sample(50_i16).unwrap(); }
+            writer.finalize().unwrap();
+        }
+        let parts = parse_script("[Sigh] Hello. [wait 3s] Goodbye.").unwrap();
+        let output = work.join("joined.wav");
+        assemble_speech(&parts, &work, &output).unwrap();
+        let mut reader = hound::WavReader::open(&output).unwrap();
+        let samples: Vec<i16> = reader.samples().map(Result::unwrap).collect();
+        let first_len = rate + 2 * KEEP_QUIET_EDGE;
+        assert_eq!(samples.len(), first_len + rate * 5);
+        assert!(samples[first_len..first_len + rate * 3].iter().all(|&v| v == 0));
+        assert!(samples[rate / 2 + 2 * KEEP_QUIET_EDGE + 240..first_len - 240].iter().any(|&v| v != 0));
+        drop(reader);
+        fs::remove_dir_all(work).unwrap();
     }
     #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("work")); assert!(args.windows(2).any(|a| a[0]=="--backend" && a[1]=="cpu")); assert!(args.windows(2).any(|a| a[0]=="--model" && a[1]==s.base)); assert!(args.contains(&"--request-sequence".into())); }
     #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert_eq!(r["requests"][0]["text_chunk_size"],2048); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }

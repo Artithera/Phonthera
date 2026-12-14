@@ -9,7 +9,31 @@ use std::os::windows::process::CommandExt;
 
 const SCRIPT: &str = "Anime fans when you ask them for recommendations:\n\nAttack on Titan.\nOne Piece.\nDemon Slayer.\nJujutsu Kaisen.\n\nPlease stop recommending anime to people.";
 const LEGACY_VOICE: &str = "Young American woman in her early twenties, slightly husky mid-low voice, natural conversational delivery, subtle vocal fry, dry sarcasm and restrained irritation, increasingly unimpressed, deadpan punchline, casual smartphone narration.";
-const VOICE: &str = "Native American English woman in her twenties with a slightly husky mid-low voice. Natural conversational pace, dry sarcasm and a deadpan delivery. Clear studio recording, no background noise.";
+const PREVIOUS_VOICE: &str = "Native American English woman in her twenties with a slightly husky mid-low voice. Natural conversational pace, dry sarcasm and a deadpan delivery. Clear studio recording, no background noise.";
+const VOICE: &str = "American English-speaking woman in her twenties with a slightly husky mid-low voice.";
+const EXPRESSIVE: &str = "Animated conversational sarcasm, playful mockery escalating to audible exasperation, expressive pitch and stress, natural audible breaths and a pointed final punchline.";
+const EXPRESSIVE_SCRIPT: &str = "Anime fans when you ask them for recommendations:\n\nAttack on Titan. One Piece. Demon Slayer. Jujutsu Kaisen.\n\n[sigh] Please stop recommending anime to people.";
+const DELIVERY_PRESETS: &[(&str, &str)] = &[
+    ("Natural", "Spontaneous conversational delivery with natural pitch variation, expressive stress and audible breaths."),
+    ("Sarcastic", EXPRESSIVE),
+    ("Amused", "Playfully amused, smiling voice with lively pitch and light laughter."),
+    ("Excited", "Excited and enthusiastic, energetic pace, wide pitch variation and emphatic stress."),
+    ("Angry", "Frustrated and angry, sharp emphasis and forceful delivery."),
+    ("Sad", "Sad and subdued, slow vulnerable delivery with breathy tremors."),
+    ("Anxious", "Nervous, slightly shaky and hesitant, quick uneven breaths."),
+    ("Whisper", "Soft intimate whisper with audible breath and gentle pacing."),
+    ("Deadpan", "Dry, understated delivery with restrained emotion and deliberate timing."),
+];
+const VOCAL_TAGS: &[(&str, &str, &str)] = &[
+    ("Sigh", "[sigh]", "Native sigh cue"),
+    ("Laugh", "[laughing]", "Native laughter cue"),
+    ("Hesitate", "[Uhm]", "Native hesitation cue"),
+    ("Shush", "[Shh]", "Native shushing cue"),
+    ("Surprise", "[Surprise-wa]", "Native surprise vocalization"),
+    ("Annoyed", "[Dissatisfaction-hnn]", "Native dissatisfied vocalization"),
+    ("Question", "[Question-oh]", "Native questioning vocalization"),
+    ("Breath", "[breath]", "Experimental: explicit breath cue; may be ignored or spoken by this model"),
+];
 const TEXT_CHUNK_SIZE: u32 = 2048;
 const ACCENT: Color32 = Color32::from_rgb(108, 224, 183);
 const BACKGROUND: Color32 = Color32::from_rgb(13, 15, 18);
@@ -24,13 +48,13 @@ const WARNING: Color32 = Color32::from_rgb(242, 187, 111);
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
-    engine: String, base: String, text: String, voice: String,
+    engine: String, base: String, text: String, voice: String, delivery: String,
     reference: String, reference_text: String, cpu: bool, steps: u32, cfg: f32,
     seed: u32, random_seed: bool, max_steps: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: SCRIPT.into(), voice: VOICE.into(), reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0 }
+        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: String::new(), reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0 }
     }
 }
 impl Settings {
@@ -40,13 +64,13 @@ impl Settings {
             if !Path::new(path).is_file() { return Err(format!("{name} not found: {path}")); }
         }
         if !self.reference.trim().is_empty() { if !Path::new(&self.reference).is_file() { return Err("Reference WAV not found.".into()); } if self.reference_text.trim().is_empty() { return Err("Enter the exact transcript of the reference WAV.".into()); } }
-        if self.voice.contains('(') || self.voice.contains(')') { return Err("Remove parentheses from the voice description; they are reserved by VoxCPM2.".into()); }
+        if [&self.voice, &self.delivery].iter().any(|s| s.contains('(') || s.contains(')')) { return Err("Remove parentheses from voice and delivery instructions; they are reserved by VoxCPM2.".into()); }
         Ok(())
     }
     fn prompt(&self) -> String {
-        let voice = self.voice.split_whitespace().collect::<Vec<_>>().join(" ");
+        let control = [&self.voice, &self.delivery].into_iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
         let text = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if voice.is_empty() { text } else { format!("({voice}){text}") }
+        if control.is_empty() { text } else { format!("({control}){text}") }
     }
     fn backend(&self) -> &'static str {
         if self.cpu { return "cpu"; }
@@ -175,7 +199,11 @@ impl App {
         style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
         cc.egui_ctx.set_style(style);
         let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
-        if settings.voice == LEGACY_VOICE { settings.voice = VOICE.into(); }
+        if settings.voice == LEGACY_VOICE || settings.voice == PREVIOUS_VOICE {
+            settings.voice = VOICE.into();
+            if settings.delivery.is_empty() { settings.delivery = EXPRESSIVE.into(); }
+            if settings.text == SCRIPT { settings.text = EXPRESSIVE_SCRIPT.into(); }
+        }
         if settings.engine == "backend/voxcpm2-cli.exe" { settings.engine = Settings::default().engine; }
         if settings.base == "models/VoxCPM2-BaseLM-Q8_0.gguf" { settings.base = Settings::default().base; }
         if fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
@@ -281,6 +309,37 @@ fn editor(ui: &mut egui::Ui, value: &mut String, rows: usize, hint: &str) {
             .font(egui::TextStyle::Body)
             .hint_text(hint),
     );
+}
+
+fn insert_vocal_tag(text: &mut String, character: usize, tag: &str) -> usize {
+    let byte = text.char_indices().nth(character).map(|(i, _)| i).unwrap_or(text.len());
+    let before = text[..byte].chars().next_back().is_some_and(|c| !c.is_whitespace());
+    let after = text[byte..].chars().next().is_some_and(|c| !c.is_whitespace());
+    let insertion = format!("{}{tag}{}", if before { " " } else { "" }, if after || byte == text.len() { " " } else { "" });
+    text.insert_str(byte, &insertion);
+    text[..byte + insertion.len()].chars().count()
+}
+
+fn narration_editor(ui: &mut egui::Ui, text: &mut String) {
+    let mut output = egui::TextEdit::multiline(text)
+        .id_salt("narration_text")
+        .desired_width(f32::INFINITY)
+        .desired_rows(7)
+        .font(egui::TextStyle::Body)
+        .hint_text("Enter the text to speak")
+        .show(ui);
+    ui.horizontal_wrapped(|ui| {
+        for &(name, tag, tooltip) in VOCAL_TAGS {
+            if ui.small_button(name).on_hover_text(tooltip).clicked() {
+                let index = output.state.cursor.char_range().map(|r| r.primary.index).unwrap_or_else(|| text.chars().count());
+                let next = insert_vocal_tag(text, index, tag);
+                let cursor = egui::text::CCursor::new(next);
+                output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(cursor, cursor)));
+                output.response.request_focus();
+                output.state.clone().store(ui.ctx(), output.response.id);
+            }
+        }
+    });
 }
 
 fn clock(seconds: f32) -> String {
@@ -509,14 +568,15 @@ impl App {
                         ui.label(RichText::new("Narration").size(24.0).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("AnimeHub preset").clicked() {
-                                self.settings.text = SCRIPT.into();
+                                self.settings.text = EXPRESSIVE_SCRIPT.into();
                                 self.settings.voice = VOICE.into();
+                                self.settings.delivery = EXPRESSIVE.into();
                                 self.settings.reference.clear();
                                 self.settings.reference_text.clear();
                             }
                         });
                     });
-                    editor(ui, &mut self.settings.text, 7, "Enter the text to speak");
+                    narration_editor(ui, &mut self.settings.text);
                     muted(ui, format!("{} characters / {} words", self.settings.text.chars().count(), self.settings.text.split_whitespace().count()));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -525,7 +585,17 @@ impl App {
                             if ui.small_button("Clear").clicked() { self.settings.voice.clear(); }
                         });
                     });
-                    editor(ui, &mut self.settings.voice, 4, "Describe the speaker, tone and delivery");
+                    editor(ui, &mut self.settings.voice, 3, "Describe speaker identity, accent and vocal texture");
+                    ui.horizontal(|ui| {
+                        section(ui, "Delivery");
+                        ui.menu_button("Presets", |ui| {
+                            for &(name, instruction) in DELIVERY_PRESETS {
+                                if ui.button(name).clicked() { self.settings.delivery = instruction.into(); ui.close_menu(); }
+                            }
+                        });
+                        if ui.small_button("Clear").clicked() { self.settings.delivery.clear(); }
+                    });
+                    editor(ui, &mut self.settings.delivery, 3, "Emotion, pitch, pace, emphasis, breathing and acting direction");
                     ui.collapsing(if self.settings.reference.is_empty() { "Reference audio (optional)" } else { "Reference audio (attached)" }, |ui| {
                         picker(ui, "Reference WAV", &mut self.settings.reference, "wav");
                         muted(ui, "Exact reference transcript");
@@ -574,6 +644,19 @@ mod tests {
     use super::*;
     #[test] fn native_prompt() { let mut s=Settings::default(); s.voice="Dry sarcasm".into(); s.text="Hello.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello."); s.voice.clear(); assert_eq!(s.prompt(),"Hello."); }
     #[test] fn design_prompt_preserves_conditioning_and_normalizes_layout() { let mut s=Settings::default(); s.voice="Dry\n sarcasm".into(); s.text="Hello.\n\nOne Piece.\nGoodbye.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello. One Piece. Goodbye."); }
+    #[test] fn delivery_and_native_tags() {
+        let mut s = Settings::default();
+        s.voice = "Young woman".into();
+        s.delivery = "Sarcastic and breathy".into();
+        s.text = "Hello. [sigh] Really?".into();
+        assert_eq!(s.request(42)["requests"][0]["text"], "(Young woman; Sarcastic and breathy)Hello. [sigh] Really?");
+    }
+    #[test] fn tag_insertion_uses_character_indices() {
+        let mut text = "Voilà monde".to_owned();
+        let cursor = insert_vocal_tag(&mut text, 6, "[sigh]");
+        assert_eq!(text, "Voilà [sigh] monde");
+        assert_eq!(cursor, 13);
+    }
     #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("work")); assert!(args.windows(2).any(|a| a[0]=="--backend" && a[1]=="cpu")); assert!(args.windows(2).any(|a| a[0]=="--model" && a[1]==s.base)); assert!(args.contains(&"--request-sequence".into())); }
     #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert_eq!(r["requests"][0]["text_chunk_size"],2048); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }
     #[test] fn clone_request() { let mut s=Settings::default(); s.reference="ref.wav".into(); s.reference_text="Reference words.".into(); let r=s.request(42); assert_eq!(r["requests"][0]["audio"],"ref.wav"); assert_eq!(r["requests"][0]["voice_ref"],"ref.wav"); assert_eq!(r["requests"][0]["reference_text"],"Reference words."); }

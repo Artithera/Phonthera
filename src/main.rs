@@ -305,12 +305,13 @@ fn record_eos_status(take: &mut Take, work: &Path, count: usize) {
     take.eos_diagnostics = (!confirmed).then(|| work.to_path_buf());
 }
 
-enum Event { Done(Result<Take, String>), Auditions(Vec<Take>), Cancelled }
+enum Event { Done(Result<Take, String>), Auditions { takes: Vec<Take>, warning: Option<String> }, Cancelled }
 struct Job {
     rx: Receiver<Event>,
     logs: Receiver<String>,
     dropped_logs: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
+    processing: Arc<AtomicBool>,
     started: Instant,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -380,6 +381,8 @@ fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job
     let dropped = Arc::clone(&dropped_logs);
     let cancel = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::clone(&cancel);
+    let processing = Arc::new(AtomicBool::new(false));
+    let processing_audio = Arc::clone(&processing);
     let started = Instant::now();
     let worker = thread::spawn(move || {
         let work = output.with_extension("work");
@@ -437,21 +440,30 @@ fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job
         };
         let _ = stdout.join();
         let _ = stderr.join();
+        processing_audio.store(true, Ordering::Relaxed);
         let event = if cancelled.load(Ordering::Relaxed) {
             Event::Cancelled
-        } else if let Err(e) = status {
-            Event::Done(Err(e))
         } else if audition {
-            let takes = collect_auditions(&work, &output, seed, started.elapsed().as_secs_f32(), settings.backend() == "cpu", &cancelled);
+            let mut takes = collect_auditions(&work, &output, seed, started.elapsed().as_secs_f32(), settings.backend() == "cpu", &cancelled);
             if cancelled.load(Ordering::Relaxed) {
                 for take in takes { let _ = fs::remove_file(take.path); }
                 Event::Cancelled
             } else if takes.is_empty() {
-                Event::Done(Err("No valid audition audio was produced.".into()))
+                Event::Done(Err(status.err().unwrap_or_else(|| "No valid audition audio was produced.".into())))
             } else {
-                if takes.len() == AUDITION_COUNT && takes.iter().all(|t| t.eos_diagnostics.is_none()) { let _ = fs::remove_dir_all(&work); }
-                Event::Auditions(takes)
+                let warning = if let Err(e) = status {
+                    for take in &mut takes { take.eos_diagnostics = Some(work.clone()); }
+                    Some(format!("{e} Recovered available auditions. Diagnostics: {}", work.display()))
+                } else if takes.len() != AUDITION_COUNT || takes.iter().any(|t| t.eos_diagnostics.is_some()) {
+                    Some(format!("Check audition endings and missing samples. Diagnostics: {}", work.display()))
+                } else {
+                    let _ = fs::remove_dir_all(&work);
+                    None
+                };
+                Event::Auditions { takes, warning }
             }
+        } else if let Err(e) = status {
+            Event::Done(Err(e))
         } else {
             let result = assemble_speech_cancellable(&parts, &work, &output, &cancelled)
                 .and_then(|_| Take::read_cancellable(output.clone(), seed, started.elapsed().as_secs_f32(), &cancelled));
@@ -472,7 +484,7 @@ fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job
         };
         let _ = tx.send(event);
     });
-    Job { rx, logs, dropped_logs, cancel, started, worker: Some(worker) }
+    Job { rx, logs, dropped_logs, cancel, processing, started, worker: Some(worker) }
 }
 
 struct Player { sink: Sink, _stream: OutputStream }
@@ -523,7 +535,9 @@ impl App {
         style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
         style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
         cc.egui_ctx.set_style(style);
-        let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+        let saved: Option<Settings> = cc.storage.and_then(|s| eframe::get_value(s, "settings"));
+        let first_launch = saved.is_none();
+        let mut settings = saved.unwrap_or_default();
         if settings.voice == LAST_DESIGN || settings.voice == LAST_VOICE || settings.voice == LEGACY_VOICE || settings.voice == PREVIOUS_VOICE {
             settings.voice = VOICE.into();
             if settings.delivery.is_empty() || settings.delivery == LAST_DELIVERY || settings.delivery == LAST_ACTING { settings.delivery = EXPRESSIVE.into(); }
@@ -532,7 +546,7 @@ impl App {
         settings.migrate_voice_defaults();
         if settings.engine == "backend/voxcpm2-cli.exe" { settings.engine = Settings::default().engine; }
         if settings.base == "models/VoxCPM2-BaseLM-Q8_0.gguf" { settings.base = Settings::default().base; }
-        if fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
+        if first_launch && fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
         Self { settings, setup: None, job: None, takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false, wait_seconds: 3.0 }
     }
     fn setup_needed(&self) -> bool {
@@ -595,12 +609,29 @@ impl App {
         let mut finished = false;
         match job.rx.try_recv() {
             Ok(Event::Done(result)) => { finished = true; match result { Ok(take) => { self.message = if let Some(work) = &take.eos_diagnostics { format!("Audio generated; ending not verified. Preview before export. Diagnostics: {}", work.display()) } else { "Generation complete.".into() }; self.takes.push(take); self.selected = Some(self.takes.len()-1); self.player = None; }, Err(e) => { self.message = e; self.log_open = true; } } },
-            Ok(Event::Auditions(takes)) => { finished = true; let count = takes.len(); self.takes.extend(takes); self.selected = Some(self.takes.len()-1); self.player = None; self.message = if count == AUDITION_COUNT && self.takes[self.takes.len()-count..].iter().all(|t| t.eos_diagnostics.is_none()) { format!("{count} voice auditions complete. Select a voice and lock it.") } else { format!("{count}/{AUDITION_COUNT} voice auditions available. Check flagged endings before locking.") }; },
+            Ok(Event::Auditions { takes, warning }) => {
+                finished = true;
+                let count = takes.len();
+                self.takes.extend(takes);
+                self.selected = Some(self.takes.len()-1);
+                self.player = None;
+                self.message = if let Some(warning) = warning {
+                    format!("{count}/{AUDITION_COUNT} auditions available. {warning}")
+                } else { format!("{count} voice auditions complete. Select a voice and lock it.") };
+            },
             Ok(Event::Cancelled) => { finished = true; self.message = "Generation cancelled.".into(); },
             Err(mpsc::TryRecvError::Empty) => {},
             Err(mpsc::TryRecvError::Disconnected) => { finished = true; self.message = "Inference worker terminated unexpectedly.".into(); }
         }
-        if finished { self.job = None; self.cancelling = false; }
+        if finished {
+            // The worker may have queued its final logs after the first drain.
+            self.logs.extend(job.logs.try_iter().take(LIVE_LOG_CAPACITY));
+            let dropped = job.dropped_logs.swap(0, Ordering::Relaxed);
+            if dropped > 0 { self.logs.push(format!("[{dropped} live log lines omitted]")); }
+            if self.logs.len() > 2000 { self.logs.drain(..self.logs.len() - 2000); }
+            self.job = None;
+            self.cancelling = false;
+        }
     }
     fn play(&mut self) {
         if let Some(p) = &self.player { if !p.sink.empty() { if p.sink.is_paused() { p.sink.play(); } else { p.sink.pause(); } return; } }
@@ -846,7 +877,8 @@ impl App {
                         ui.label("Downloading engine and model");
                     } else if let Some(job) = &self.job {
                         ui.spinner();
-                        ui.label(format!("Generating / {:.1}s", job.started.elapsed().as_secs_f32()));
+                        let stage = if self.cancelling { "Cancelling" } else if job.processing.load(Ordering::Relaxed) { "Preparing audio" } else { "Generating" };
+                        ui.label(format!("{stage} / {:.1}s", job.started.elapsed().as_secs_f32()));
                         if ui.add_enabled(!self.cancelling, egui::Button::new(if self.cancelling { "Cancelling..." } else { "Cancel" })).clicked() {
                             job.cancel.store(true, Ordering::Relaxed);
                             self.cancelling = true;
@@ -915,9 +947,9 @@ impl App {
                     if ui.button(if playing { "Pause" } else { "Play" }).clicked() { self.play(); }
                     if ui.button("Stop").clicked() { self.player = None; }
                     if ui.button("Export WAV").clicked() { self.export(); }
-                    if ui.button("Use seed").clicked() { self.settings.seed = seed; self.settings.random_seed = false; }
+                    if ui.add_enabled(self.job.is_none() && self.setup.is_none(), egui::Button::new("Use seed")).clicked() { self.settings.seed = seed; self.settings.random_seed = false; }
                     if let Some(take) = self.selected.and_then(|i| self.takes.get(i)).filter(|t| t.audition) {
-                        if ui.add_enabled(self.job.is_none(), egui::Button::new("Lock voice")).clicked() {
+                        if ui.add_enabled(self.job.is_none() && self.setup.is_none(), egui::Button::new("Lock voice")).clicked() {
                             self.settings.reference = take.path.to_string_lossy().into_owned();
                             self.settings.reference_text.clear();
                             self.settings.seed = take.seed;
@@ -1087,6 +1119,37 @@ mod tests {
         let path = Path::new("does-not-exist.wav");
         assert_eq!(Take::read_cancellable(path.to_path_buf(), 42, 0.0, &flag).err().as_deref(), Some("Generation cancelled."));
         assert_eq!(assemble_speech_cancellable(&parse_script("Hello.").unwrap(), Path::new("."), path, &flag).err().as_deref(), Some("Generation cancelled."));
+    }
+    #[test] fn auditions_recover_valid_wavs_and_keep_unverified_endings() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let work = std::env::temp_dir().join(format!("phonthera-audition-test-{}-{now}", std::process::id()));
+        fs::create_dir_all(work.join("out")).unwrap();
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        for i in [0, 2] {
+            let mut writer = hound::WavWriter::create(work.join("out").join(format!("{}.wav", speech_id(i))), spec).unwrap();
+            for _ in 0..480 { writer.write_sample(1000_i16).unwrap(); }
+            writer.finalize().unwrap();
+        }
+        fs::write(work.join("out/speech-1.wav"), b"invalid").unwrap();
+        let output = work.join("take.wav");
+        let takes = collect_auditions(&work, &output, 42, 1.0, false, &AtomicBool::new(false));
+        assert_eq!(takes.len(), 2);
+        assert_eq!(takes[0].seed, 42);
+        assert_eq!(takes[1].seed, 44);
+        assert!(takes.iter().all(|t| t.audition && t.eos_diagnostics.as_deref() == Some(work.as_path())));
+        assert!(!output.with_extension("audition-1.wav").exists());
+        assert!(work.join("out/speech.wav").is_file());
+        fs::remove_dir_all(work).unwrap();
+    }
+    #[test] fn invalid_float_wav_is_rejected() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("phonthera-nan-test-{}-{now}.wav", std::process::id()));
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        writer.write_sample(f32::NAN).unwrap();
+        writer.finalize().unwrap();
+        assert!(Take::read(path.clone(), 42, 0.0).is_err());
+        fs::remove_file(path).unwrap();
     }
     #[test] fn native_prompt() { let mut s=Settings::default(); s.voice="Dry sarcasm".into(); s.delivery.clear(); s.text="Hello.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello."); s.voice.clear(); assert_eq!(s.prompt(),"Hello."); }
     #[test] fn design_prompt_preserves_conditioning_and_normalizes_layout() { let mut s=Settings::default(); s.voice="Dry\n sarcasm".into(); s.delivery.clear(); s.text="Hello.\n\nOne Piece.\nGoodbye.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello. One Piece. Goodbye."); }

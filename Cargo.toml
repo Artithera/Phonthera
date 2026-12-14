@@ -1,0 +1,15 @@
+[package]
+name = "phonthera"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence", "x11"] }
+serde = { version = "1", features = ["derive"] }
+rfd = "0.15"
+hound = "3.5"
+rodio = { version = "0.20", default-features = false, features = ["wav"] }
+
+[profile.release]
+lto = "thin"
+strip = true

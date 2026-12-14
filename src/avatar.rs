@@ -582,6 +582,36 @@ mod tests {
         assert!(raw_frames(&dir, 2, 2, 1.0).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
+    // Explicit, opt-in integration test; downloads are handled by setup-avatar.ps1.
+    // The ordinary test suite remains offline and fast.
+    #[test]
+    #[ignore = "requires installed native TalkingHead runtime and licensed sample media"]
+    fn native_avatar_smoke() {
+        let image = absolute(Path::new(&std::env::var("PHONTHERA_AVATAR_SMOKE_IMAGE").expect("portrait fixture"))).unwrap();
+        let audio = absolute(Path::new(&std::env::var("PHONTHERA_AVATAR_SMOKE_AUDIO").expect("WAV fixture"))).unwrap();
+        let work = absolute(Path::new("avatars/smoke")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let settings = AvatarSettings {
+            backend: Backend::Cpu, quality: Quality::Realtime, resolution: 512,
+            use_take: false, format: Format::Mp4, ..AvatarSettings::default()
+        };
+        assert!(settings.ready(), "install CPU/realtime avatar runtime");
+        let (tx, _rx) = mpsc::channel();
+        let video = render(&settings, &image, &audio, &work, &AtomicBool::new(false), &tx)
+            .expect("native portrait-to-video inference and encoding");
+        assert!(video.frames > 1 && video.path.is_file());
+        // Decode the rendered animation and check that at least two frames differ.
+        // This catches a static placeholder but does not certify lip-sync fidelity.
+        let encoder = absolute(&ffmpeg("ffmpeg")).unwrap();
+        let hash = run(Command::new(encoder).args(["-nostdin", "-v", "error", "-i"])
+            .arg(&video.path).args(["-map", "0:v:0", "-f", "framemd5", "-"]),
+            &work, "motion-check", &AtomicBool::new(false), false).unwrap();
+        let hashes: std::collections::HashSet<_> = fs::read_to_string(hash).unwrap()
+            .lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.rsplit(',').next().map(str::trim))
+            .map(str::to_owned).collect();
+        assert!(hashes.len() > 1, "animation contains no decoded pixel motion");
+        println!("Native avatar smoke: {} frames, {} distinct decoded frame hashes, {:.2}s processing", video.frames, hashes.len(), video.elapsed);
+    }
     #[test]
     fn wav_duration_gate() {
         let dir = temp();

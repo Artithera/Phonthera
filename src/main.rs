@@ -8,7 +8,9 @@ use std::{fs::{self, File}, io::{BufRead, BufReader}, path::{Path, PathBuf}, pro
 use std::os::windows::process::CommandExt;
 
 const SCRIPT: &str = "Anime fans when you ask them for recommendations:\n\nAttack on Titan.\nOne Piece.\nDemon Slayer.\nJujutsu Kaisen.\n\nPlease stop recommending anime to people.";
-const VOICE: &str = "Young American woman in her early twenties, slightly husky mid-low voice, natural conversational delivery, subtle vocal fry, dry sarcasm and restrained irritation, increasingly unimpressed, deadpan punchline, casual smartphone narration.";
+const LEGACY_VOICE: &str = "Young American woman in her early twenties, slightly husky mid-low voice, natural conversational delivery, subtle vocal fry, dry sarcasm and restrained irritation, increasingly unimpressed, deadpan punchline, casual smartphone narration.";
+const VOICE: &str = "Native American English woman in her twenties with a slightly husky mid-low voice. Natural conversational pace, dry sarcasm and a deadpan delivery. Clear studio recording, no background noise.";
+const TEXT_CHUNK_SIZE: u32 = 2048;
 const ACCENT: Color32 = Color32::from_rgb(108, 224, 183);
 const BACKGROUND: Color32 = Color32::from_rgb(13, 15, 18);
 const PANEL: Color32 = Color32::from_rgb(19, 22, 26);
@@ -42,8 +44,9 @@ impl Settings {
         Ok(())
     }
     fn prompt(&self) -> String {
-        let voice = self.voice.trim();
-        if voice.is_empty() { self.text.trim().to_owned() } else { format!("({voice}){}", self.text.trim()) }
+        let voice = self.voice.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if voice.is_empty() { text } else { format!("({voice}){text}") }
     }
     fn backend(&self) -> &'static str {
         if self.cpu { return "cpu"; }
@@ -52,7 +55,7 @@ impl Settings {
     fn request(&self, seed: u32) -> serde_json::Value {
         let text = self.prompt();
         let limit = if self.max_steps == 0 { (80 + text.chars().count() * 12 / 10).min(2000) as u32 } else { self.max_steps };
-        let mut request = serde_json::json!({"id":"speech","text":text,"seed":seed,"num_inference_steps":self.steps,"guidance_scale":self.cfg,"text_chunk_size":200,"max_tokens":limit});
+        let mut request = serde_json::json!({"id":"speech","text":text,"seed":seed,"num_inference_steps":self.steps,"guidance_scale":self.cfg,"text_chunk_size":TEXT_CHUNK_SIZE,"max_tokens":limit});
         if !self.reference.trim().is_empty() {
             request["audio"] = serde_json::json!(self.reference);
             request["voice_ref"] = serde_json::json!(self.reference);
@@ -109,8 +112,17 @@ fn launch(settings: Settings, output: PathBuf, seed: u32) -> Job {
             match child.try_wait() { Ok(Some(status)) => break Some(if status.success() { fs::rename(work.join("out/speech.wav"), &output).map_err(|e| format!("Engine did not produce speech.wav: {e}")).and_then(|_| Take::read(output.clone(), seed, started.elapsed().as_secs_f32())) } else { Err(format!("Inference exited with {status}. See the engine log.")) }), Ok(None) => thread::sleep(Duration::from_millis(80)), Err(e) => { stop(&mut child); break Some(Err(e.to_string())); } }
         };
         let _ = stdout.join(); let _ = stderr.join();
-        if let Ok(log) = fs::read_to_string(work.join("engine.log")) { if !log.contains("eos_accepted_at_patch") && matches!(&result, Some(Ok(_))) { let _ = tx.send(Event::Log("Warning: engine did not report a confirmed end of speech; audio may be truncated.".into())); } }
-        let _ = fs::remove_dir_all(&work);
+        let result = match result {
+            Some(Ok(take)) if !fs::read_to_string(work.join("engine.log")).is_ok_and(|log| log.contains("eos_accepted_at_patch")) => {
+                drop(take);
+                Some(Err("The engine did not confirm end of speech. Try another seed.".into()))
+            },
+            other => other,
+        };
+        let result = match result {
+            Some(Err(e)) => Some(Err(format!("{e} Diagnostics retained at {}", work.display()))),
+            other => { let _ = fs::remove_dir_all(&work); other },
+        };
         match result { Some(Ok(take)) => { let _ = tx.send(Event::Done(Ok(take))); }, Some(Err(e)) => { let _ = fs::remove_file(output); let _ = tx.send(Event::Done(Err(e))); }, None => { let _ = fs::remove_file(output); let _ = tx.send(Event::Cancelled); } }
     });
     Job { rx, cancel, started, worker: Some(worker) }
@@ -163,6 +175,7 @@ impl App {
         style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
         cc.egui_ctx.set_style(style);
         let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+        if settings.voice == LEGACY_VOICE { settings.voice = VOICE.into(); }
         if settings.engine == "backend/voxcpm2-cli.exe" { settings.engine = Settings::default().engine; }
         if settings.base == "models/VoxCPM2-BaseLM-Q8_0.gguf" { settings.base = Settings::default().base; }
         if fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
@@ -560,7 +573,8 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
     #[test] fn native_prompt() { let mut s=Settings::default(); s.voice="Dry sarcasm".into(); s.text="Hello.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello."); s.voice.clear(); assert_eq!(s.prompt(),"Hello."); }
+    #[test] fn design_prompt_preserves_conditioning_and_normalizes_layout() { let mut s=Settings::default(); s.voice="Dry\n sarcasm".into(); s.text="Hello.\n\nOne Piece.\nGoodbye.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello. One Piece. Goodbye."); }
     #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("work")); assert!(args.windows(2).any(|a| a[0]=="--backend" && a[1]=="cpu")); assert!(args.windows(2).any(|a| a[0]=="--model" && a[1]==s.base)); assert!(args.contains(&"--request-sequence".into())); }
-    #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }
+    #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert_eq!(r["requests"][0]["text_chunk_size"],2048); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }
     #[test] fn clone_request() { let mut s=Settings::default(); s.reference="ref.wav".into(); s.reference_text="Reference words.".into(); let r=s.request(42); assert_eq!(r["requests"][0]["audio"],"ref.wav"); assert_eq!(r["requests"][0]["voice_ref"],"ref.wav"); assert_eq!(r["requests"][0]["reference_text"],"Reference words."); }
 }

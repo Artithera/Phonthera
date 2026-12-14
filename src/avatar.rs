@@ -17,20 +17,14 @@ use std::os::windows::process::CommandExt;
 
 const ROOT: &str = "avatar-runtime";
 const NATIVE_FPS: u32 = 25;
-// Automatic prosody gestures require offline inference and whole-clip statistics.
-const OFFLINE_GESTURE_SECONDS: f64 = 30.0;
 const DISK_RESERVE: u64 = 1 << 30;
 const MAX_FRAME_COUNT: u64 = 1_000_000; // six-digit engine frame indices
 
-fn render_mode(seconds: f64, gestures: bool) -> Result<&'static str, String> {
-    if gestures {
-        if seconds > OFFLINE_GESTURE_SECONDS {
-            return Err("Automatic prosody gestures require offline inference. Disable Automatic prosody gestures for longer clips; lip sync, blinking and head motion remain enabled.".into());
-        }
-        Ok("offline")
-    } else {
-        Ok("streaming")
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum InferenceMode { Offline, Streaming }
+impl InferenceMode {
+    fn key(self) -> &'static str { match self { Self::Offline => "offline", Self::Streaming => "streaming" } }
+    fn gestures(self, requested: bool) -> bool { requested && self == Self::Offline }
 }
 
 fn storage_required(w: u32, h: u32, seconds: f64, format: Format) -> Result<u64, String> {
@@ -101,6 +95,7 @@ pub(super) struct AvatarSettings {
     head_motion: f32,
     eyes: bool,
     gestures: bool,
+    mode: InferenceMode,
     fade: f32,
     resolution: u32,
     fps: u32,
@@ -115,7 +110,7 @@ impl Default for AvatarSettings {
             image: String::new(), audio: String::new(), use_take: true,
             backend: Backend::Vulkan, quality: Quality::Full,
             emotion: "neutral".into(), head_motion: 0.45, eyes: true,
-            gestures: false, fade: 0.2, resolution: 768, fps: 30, format: Format::Mp4,
+            gestures: false, mode: InferenceMode::Offline, fade: 0.2, resolution: 768, fps: 30, format: Format::Mp4,
             green_screen: false, key_similarity: 0.16, seed: 1,
         }
     }
@@ -319,7 +314,7 @@ impl Drop for Work {
 fn render(settings: &AvatarSettings, image: &Path, audio: &Path, work: &Path, flag: &AtomicBool, tx: &mpsc::Sender<Event>) -> Result<Video, String> {
     let started = Instant::now();
     let seconds = audio_duration(audio)?;
-    let mode = render_mode(seconds, settings.gestures)?;
+    let mode = settings.mode.key();
     let engine = absolute(&settings.engine())?;
     let model = absolute(&settings.model())?;
     let encoder = absolute(&ffmpeg("ffmpeg"))?;
@@ -362,7 +357,7 @@ fn render(settings: &AvatarSettings, image: &Path, audio: &Path, work: &Path, fl
         .arg("--request-option").arg(format!("fade_out_duration_sec={}", settings.fade))
         .args(["--session-option", r#"talkinghead.exec_plan={"renderer":{"impl":"ggml"}}"#, "--out-dir"]).arg(&frames)
         .arg("--log").arg("--log-file").arg(work.join("engine.log"));
-    if settings.gestures { cmd.args(["--request-option", "gestures=auto"]); }
+    if settings.mode.gestures(settings.gestures) { cmd.args(["--request-option", "gestures=auto"]); }
     run(&mut cmd, work, "inference", flag, false)?;
     let count = raw_frames(&frames, w, h, seconds)?;
     let _ = tx.send(Event::Stage(format!("Encoding {} FPS {}", settings.fps, settings.format.ext().to_uppercase())));
@@ -476,8 +471,7 @@ impl AvatarState {
             let audio = if self.settings.use_take {
                 absolute(take.ok_or("Select a narration take or import a WAV.")?)?
             } else { input_path(&self.settings.audio, "narration WAV")? };
-            let seconds = audio_duration(&audio)?;
-            render_mode(seconds, self.settings.gestures)?;
+            audio_duration(&audio)?;
             if !self.settings.ready() { return Err("Install the selected avatar runtime first.".into()); }
             Ok((image, audio))
         })();
@@ -540,10 +534,21 @@ impl AvatarState {
                     ui.add(egui::Slider::new(&mut self.settings.head_motion, 0.0..=1.0).text("Head movement"));
                     ui.add(egui::Slider::new(&mut self.settings.fade, 0.0..=1.0).text("Expression fade (s)"));
                     ui.checkbox(&mut self.settings.eyes, "Animate blinking and gaze");
-                    ui.checkbox(&mut self.settings.gestures, "Automatic prosody gestures").on_hover_text("Offline mode, up to 30 seconds. Disable for long-form streaming; normal head motion and blinking still work.");
+                    ui.add_enabled_ui(self.settings.mode == InferenceMode::Offline, |ui| {
+                        ui.checkbox(&mut self.settings.gestures, "Automatic prosody gestures").on_hover_text("Requires offline inference and whole-clip statistics.");
+                    });
                     ui.horizontal(|ui| { ui.label("Motion seed"); ui.add(egui::DragValue::new(&mut self.settings.seed).range(0..=i32::MAX as u32)); });
                     ui.separator();
                     section(ui, "Renderer & export");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Inference");
+                        ui.selectable_value(&mut self.settings.mode, InferenceMode::Offline, "Offline");
+                        ui.selectable_value(&mut self.settings.mode, InferenceMode::Streaming, "Streaming");
+                    });
+                    muted(ui, match self.settings.mode {
+                        InferenceMode::Offline => "Full audio context; memory use increases with clip length.",
+                        InferenceMode::Streaming => "Bounded audio context; automatic prosody gestures are disabled.",
+                    });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Backend");
                         for backend in [Backend::Cuda, Backend::Vulkan, Backend::Cpu] { ui.selectable_value(&mut self.settings.backend, backend, backend.name()); }
@@ -568,7 +573,7 @@ impl AvatarState {
                         if self.settings.green_screen { ui.add(egui::Slider::new(&mut self.settings.key_similarity, 0.01..=0.4).text("Key tolerance")); }
                     });
                     if self.settings.format == Format::Mp4 && self.settings.green_screen { self.settings.green_screen = false; }
-                    muted(ui, "Long-form streaming uses available disk space. Automatic prosody gestures require short offline clips.");
+                    muted(ui, "No fixed duration cap in either mode. Available disk space and inference resources determine practical limits.");
                     if self.settings.ready() {
                         ui.horizontal_wrapped(|ui| {
                             if ui.add(primary("Generate animation")).clicked() { self.launch(take); }
@@ -667,7 +672,7 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         let settings = AvatarSettings {
             backend: Backend::Cpu, quality: Quality::Realtime, resolution: 512,
-            use_take: false, format: Format::Mp4, ..AvatarSettings::default()
+            use_take: false, format: Format::Mp4, mode: InferenceMode::Streaming, ..AvatarSettings::default()
         };
         assert!(settings.ready(), "install CPU/realtime avatar runtime");
         let (tx, _rx) = mpsc::channel();
@@ -688,10 +693,19 @@ mod tests {
     }
     #[test]
     fn long_form_mode_and_storage_budget() {
-        assert_eq!(render_mode(180.0, false).unwrap(), "streaming");
-        assert_eq!(render_mode(1.5, false).unwrap(), "streaming");
-        assert_eq!(render_mode(10.0, true).unwrap(), "offline");
-        assert!(render_mode(180.0, true).is_err());
+        let defaults: AvatarSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.mode, InferenceMode::Offline);
+        assert_eq!(InferenceMode::Offline.key(), "offline");
+        assert_eq!(InferenceMode::Streaming.key(), "streaming");
+        assert!(InferenceMode::Offline.gestures(true));
+        assert!(!InferenceMode::Offline.gestures(false));
+        assert!(!InferenceMode::Streaming.gestures(true));
+        let mut settings = defaults;
+        settings.mode = InferenceMode::Streaming;
+        settings.gestures = true;
+        let restored: AvatarSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.mode, InferenceMode::Streaming);
+        assert!(restored.gestures);
         let short = storage_required(768, 432, 30.0, Format::Mp4).unwrap();
         let long = storage_required(768, 432, 180.0, Format::Mp4).unwrap();
         assert!(long > short && long > 3_000_000_000);

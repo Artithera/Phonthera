@@ -2,6 +2,14 @@ name: Portable Windows release
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths:
+      - 'scripts/package-backend.ps1'
+      - '.github/workflows/release.yml'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'setup.ps1'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -50,6 +58,7 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
   publish:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: package
     runs-on: ubuntu-latest
     permissions:

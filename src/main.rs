@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use rodio::{Decoder, OutputStream, Sink};
 use serde::{Deserialize, Serialize};
-use std::{fs::{self, File}, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender}}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{fs::{self, File}, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc::{self, Receiver, SyncSender}}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -156,11 +156,17 @@ impl Settings {
     }
     fn validate(&self) -> Result<(), String> {
         parse_script(&self.text)?;
+        if !(4..=30).contains(&self.steps) || !self.cfg.is_finite() || !(1.0..=3.0).contains(&self.cfg) || self.max_steps > 2000 || self.seed > i32::MAX as u32 {
+            return Err("Invalid generation settings. Reset generation settings and try again.".into());
+        }
         for (name, path) in [("Inference executable", &self.engine), ("VoxCPM2 GGUF", &self.base)] {
             if !Path::new(path).is_file() { return Err(format!("{name} not found: {path}")); }
         }
         if !self.reference.trim().is_empty() && !Path::new(&self.reference).is_file() { return Err("Reference WAV not found.".into()); }
-        if [&self.voice, &self.delivery].iter().any(|s| s.contains('(') || s.contains(')')) { return Err("Remove parentheses from voice and delivery instructions; they are reserved by VoxCPM2.".into()); }
+        let invalid_control = |s: &str| s.contains('(') || s.contains(')');
+        if invalid_control(&self.delivery) || (self.reference.trim().is_empty() && invalid_control(&self.voice)) {
+            return Err("Remove parentheses from active voice and delivery instructions; they are reserved by VoxCPM2.".into());
+        }
         Ok(())
     }
     #[cfg(test)]
@@ -173,14 +179,14 @@ impl Settings {
     }
     fn backend(&self) -> &'static str {
         if self.cpu { return "cpu"; }
-        if fs::read_to_string(Path::new(&self.engine).parent().unwrap_or(Path::new("backend")).join("backend-kind.txt")).is_ok_and(|s| s.trim() == "vulkan") { "vulkan" } else { "cuda" }
+        if fs::read_to_string(Path::new(&self.engine).parent().unwrap_or(Path::new("backend")).join("backend-kind.txt")).is_ok_and(|s| matches!(s.trim(), "vulkan" | "cpu")) { "vulkan" } else { "cuda" }
     }
     #[cfg(test)]
     fn request(&self, seed: u32) -> serde_json::Value { self.request_for(seed, &parse_script(&self.text).unwrap()) }
     fn request_for(&self, seed: u32, parts: &[ScriptPart]) -> serde_json::Value {
         let requests: Vec<_> = parts.iter().filter_map(|part| match part { ScriptPart::Speech(text) => Some(text), ScriptPart::Wait(_) => None }).enumerate().map(|(index, speech)| {
         let text = self.prompt_for(speech);
-        let limit = if self.max_steps == 0 { (80 + text.chars().count() * 12 / 10).min(2000) as u32 } else { self.max_steps };
+        let limit = self.token_limit(speech);
         let mut request = serde_json::json!({"id":speech_id(index),"text":text,"seed":seed,"num_inference_steps":self.steps,"guidance_scale":self.cfg,"text_chunk_size":TEXT_CHUNK_SIZE,"max_tokens":limit});
         if !self.reference.trim().is_empty() {
             request["voice_ref"] = serde_json::json!(self.reference);
@@ -193,6 +199,12 @@ impl Settings {
         }).collect();
         serde_json::json!({"requests":requests})
     }
+    fn token_limit(&self, speech: &str) -> u32 {
+        if self.max_steps != 0 { return self.max_steps; }
+        // The conditioning prefix describes the voice; it is not spoken.
+        let spoken_chars = speech.chars().count().min(2000);
+        (80 + spoken_chars * 12 / 10).clamp(160, 2000) as u32
+    }
     fn args(&self, work: &Path) -> Vec<String> {
         vec!["--model".into(),self.base.clone(),"--task".into(),"tts".into(),"--backend".into(),self.backend().into(),"--threads".into(),"4".into(),"--request-sequence".into(),work.join("request.json").to_string_lossy().into_owned(),"--session-option".into(),"voxcpm2.audiovae_encoder_sample_capacity=576000".into(),"--out-dir".into(),work.join("out").to_string_lossy().into_owned(),"--batch-manifest-out".into(),work.join("manifest.json").to_string_lossy().into_owned(),"--log".into(),"--log-file".into(),work.join("engine.log").to_string_lossy().into_owned(),"--metrics".into()]
     }
@@ -200,32 +212,64 @@ impl Settings {
 
 struct Take { path: PathBuf, audition: bool, seed: u32, duration: f32, sample_rate: u32, peaks: Vec<f32>, elapsed: f32, eos_diagnostics: Option<PathBuf> }
 impl Take {
+    #[cfg(test)]
     fn read(path: PathBuf, seed: u32, elapsed: f32) -> Result<Self, String> {
+        Self::read_cancellable(path, seed, elapsed, &AtomicBool::new(false))
+    }
+    fn read_cancellable(path: PathBuf, seed: u32, elapsed: f32, cancelled: &AtomicBool) -> Result<Self, String> {
+        check_cancelled(cancelled)?;
         let mut wav = hound::WavReader::open(&path).map_err(|e| format!("Invalid WAV: {e}"))?;
         let spec = wav.spec();
         let samples = wav.len() as usize;
-        if samples == 0 || spec.sample_rate == 0 || spec.channels == 0 { return Err("Empty WAV output.".into()); }
+        if samples == 0 || spec.sample_rate != SAMPLE_RATE || spec.channels != 1 { return Err("Expected nonempty 48 kHz mono WAV output.".into()); }
         let width = 320usize; let mut peaks = vec![0.0_f32; width];
-        let mut accumulate = |i: usize, v: f32| { let index = (i.saturating_mul(width) / samples).min(width - 1); peaks[index] = peaks[index].max(v.abs().min(1.0)); };
+        let mut accumulate = |i: usize, v: f32| -> Result<(), String> {
+            if i % 8192 == 0 { check_cancelled(cancelled)?; }
+            if !v.is_finite() { return Err("Invalid generated audio sample.".into()); }
+            let index = (i.saturating_mul(width) / samples).min(width - 1);
+            peaks[index] = peaks[index].max(v.abs().min(1.0));
+            Ok(())
+        };
         match spec.sample_format {
-            hound::SampleFormat::Float => for (i, sample) in wav.samples::<f32>().enumerate() { accumulate(i, sample.map_err(|e| e.to_string())?); },
-            hound::SampleFormat::Int => { let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1); for (i, sample) in wav.samples::<i32>().enumerate() { accumulate(i, sample.map_err(|e| e.to_string())? as f32 / scale); } }
+            hound::SampleFormat::Float => for (i, sample) in wav.samples::<f32>().enumerate() { accumulate(i, sample.map_err(|e| e.to_string())?)?; },
+            hound::SampleFormat::Int => { let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1); for (i, sample) in wav.samples::<i32>().enumerate() { accumulate(i, sample.map_err(|e| e.to_string())? as f32 / scale)?; } }
         }
         Ok(Self { path, audition: false, seed, duration: samples as f32 / spec.channels as f32 / spec.sample_rate as f32, sample_rate: spec.sample_rate, peaks, elapsed, eos_diagnostics: None })
     }
 }
 
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) { Err("Generation cancelled.".into()) } else { Ok(()) }
+}
+
+#[cfg(test)]
 fn assemble_speech(parts: &[ScriptPart], work: &Path, output: &Path) -> Result<(), String> {
+    assemble_speech_cancellable(parts, work, output, &AtomicBool::new(false))
+}
+
+fn assemble_speech_cancellable(parts: &[ScriptPart], work: &Path, output: &Path, cancelled: &AtomicBool) -> Result<(), String> {
+    check_cancelled(cancelled)?;
     if matches!(parts, [ScriptPart::Speech(_)]) {
+        // Preserve the exact original WAV, including its sample representation.
         return fs::copy(work.join("out/speech.wav"), output).map(|_| ()).map_err(|e| format!("Could not copy speech.wav: {e}"));
     }
     let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
     let mut writer = hound::WavWriter::create(output, spec).map_err(|e| e.to_string())?;
     let mut index = 0;
     for part in parts {
+        check_cancelled(cancelled)?;
         match part {
             ScriptPart::Wait(samples) => {
-                for _ in 0..*samples { writer.write_sample(0_i16).map_err(|e| e.to_string())?; }
+                // Buffered integer writer avoids per-sample IO for long pauses.
+                let mut remaining = *samples;
+                while remaining > 0 {
+                    check_cancelled(cancelled)?;
+                    let chunk = remaining.min(8192);
+                    let mut samples = writer.get_i16_writer(chunk);
+                    for _ in 0..chunk { samples.write_sample(0); }
+                    samples.flush().map_err(|e| e.to_string())?;
+                    remaining -= chunk;
+                }
             }
             ScriptPart::Speech(_) => {
                 let mut reader = hound::WavReader::open(work.join("out").join(format!("{}.wav", speech_id(index)))).map_err(|e| format!("Missing speech segment {}: {e}", index + 1))?;
@@ -236,6 +280,7 @@ fn assemble_speech(parts: &[ScriptPart], work: &Path, output: &Path) -> Result<(
                 let length = reader.len() as usize;
                 let fade = |i: usize| (i.min(length.saturating_sub(1 + i)) as f32 / 240.0).min(1.0);
                 let mut write = |i: usize, sample: f32| -> Result<(), String> {
+                    if i % 8192 == 0 { check_cancelled(cancelled)?; }
                     if !sample.is_finite() { return Err("Invalid generated audio sample.".into()); }
                     let pcm = (sample.clamp(-1.0, 1.0) * fade(i) * 32767.0).round() as i16;
                     writer.write_sample(pcm).map_err(|e| e.to_string())
@@ -260,27 +305,88 @@ fn record_eos_status(take: &mut Take, work: &Path, count: usize) {
     take.eos_diagnostics = (!confirmed).then(|| work.to_path_buf());
 }
 
-enum Event { Log(String), Done(Result<Take, String>), Auditions(Vec<Take>), Cancelled }
-struct Job { rx: Receiver<Event>, cancel: Sender<()>, started: Instant, worker: Option<thread::JoinHandle<()>> }
-impl Drop for Job { fn drop(&mut self) { let _ = self.cancel.send(()); if let Some(worker) = self.worker.take() { let _ = worker.join(); } } }
+enum Event { Done(Result<Take, String>), Auditions(Vec<Take>), Cancelled }
+struct Job {
+    rx: Receiver<Event>,
+    logs: Receiver<String>,
+    dropped_logs: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
 const CUDA_GRAPH_WARNING: &str = "ggml_cuda_graph_set_enabled: disabling CUDA graphs due to GPU architecture";
+const LIVE_LOG_CAPACITY: usize = 512;
 
-fn relay<R: std::io::Read + Send + 'static>(reader: R, tx: Sender<Event>, graph_warning_seen: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+fn relay<R: std::io::Read + Send + 'static>(
+    reader: R, tx: SyncSender<String>, graph_warning_seen: Arc<AtomicBool>, dropped: Arc<AtomicUsize>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        for line in BufReader::new(reader).lines().map_while(Result::ok) {
-            if line.trim() == CUDA_GRAPH_WARNING && graph_warning_seen.swap(true, Ordering::Relaxed) {
-                continue;
+        let mut reader = BufReader::new(reader);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    // Never stop draining an engine pipe just because a line isn't UTF-8.
+                    let line = String::from_utf8_lossy(&bytes);
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    if line.trim() == CUDA_GRAPH_WARNING && graph_warning_seen.swap(true, Ordering::Relaxed) { continue; }
+                    match tx.try_send(line.to_owned()) {
+                        Ok(()) => {},
+                        Err(mpsc::TrySendError::Full(_)) => { dropped.fetch_add(1, Ordering::Relaxed); },
+                        Err(mpsc::TrySendError::Disconnected(_)) => {},
+                    }
+                }
             }
-            let _ = tx.send(Event::Log(line));
         }
     })
 }
 fn stop(child: &mut Child) { let _ = child.kill(); let _ = child.wait(); }
+
+fn collect_auditions(work: &Path, output: &Path, seed: u32, elapsed: f32, cpu: bool, cancelled: &AtomicBool) -> Vec<Take> {
+    let log = fs::read_to_string(work.join("engine.log")).unwrap_or_default();
+    let ok = eos_by_block(&log, AUDITION_COUNT, cpu);
+    let mut takes = Vec::new();
+    for (i, finished) in ok.into_iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) { break; }
+        let path = output.with_extension(format!("audition-{i}.wav"));
+        if fs::copy(work.join("out").join(format!("{}.wav", speech_id(i))), &path).is_ok() {
+            match Take::read_cancellable(path.clone(), audition_seed(seed, i), elapsed, cancelled) {
+                Ok(mut take) => {
+                    take.audition = true;
+                    if !finished { take.eos_diagnostics = Some(work.to_path_buf()); }
+                    takes.push(take);
+                },
+                Err(_) => { let _ = fs::remove_file(&path); }
+            }
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    takes
+}
+
 fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job {
-    let (tx, rx) = mpsc::channel(); let (cancel, cancel_rx) = mpsc::channel(); let started = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    let (log_tx, logs) = mpsc::sync_channel(LIVE_LOG_CAPACITY);
+    let dropped_logs = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::clone(&dropped_logs);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::clone(&cancel);
+    let started = Instant::now();
     let worker = thread::spawn(move || {
         let work = output.with_extension("work");
-        let parts = match parse_script(&settings.text) { Ok(parts) => parts, Err(e) => { let _ = tx.send(Event::Done(Err(e))); return; } };
+        let parts = match parse_script(&settings.text) {
+            Ok(parts) => parts,
+            Err(e) => { let _ = tx.send(Event::Done(Err(e))); return; }
+        };
         let count = parts.iter().filter(|p| matches!(p, ScriptPart::Speech(_))).count();
         let mut request = settings.request_for(seed, &parts);
         if audition {
@@ -292,58 +398,81 @@ fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job
                 r
             }).collect::<Vec<_>>());
         }
-        if let Err(e) = fs::create_dir(&work).and_then(|_| fs::write(work.join("request.json"), request.to_string())) {
+        if let Err(e) = fs::create_dir(&work) {
+            let _ = tx.send(Event::Done(Err(format!("Could not create inference workspace: {e}"))));
+            return;
+        }
+        if let Err(e) = fs::write(work.join("request.json"), request.to_string()) {
+            let _ = tx.send(Event::Done(Err(format!("Could not write inference request: {e}. Diagnostics: {}", work.display()))));
+            return;
+        }
+        if cancelled.load(Ordering::Relaxed) {
             let _ = fs::remove_dir_all(&work);
-            let _ = tx.send(Event::Done(Err(format!("Could not prepare inference: {e}")))); return;
+            let _ = tx.send(Event::Cancelled);
+            return;
         }
         let mut command = Command::new(&settings.engine);
         command.args(settings.args(&work)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (key,value) in [("VOXCPM2_KV_CAPACITY","auto"),("VOXCPM2_AUDIOVAE_CPU","1"),("VOXCPM2_AUDIOVAE_THREADS","6"),("VOXCPM2_AUDIOVAE_GPU_CHUNK",if settings.backend()=="vulkan" {"5"} else {"10"}),("VOXCPM2_TOPLU_COZ","1"),("VOXCPM2_PROBE_EOS_CONFIRMATIONS","2"),("VOXCPM2_PROBE_POSITION_CONSENSUS","8"),("VOXCPM2_PROBE_ACOUSTIC_RESCUE","1"),("VOXCPM2_PROBE_HOLD_UNTIL","0"),("VOXCPM2_PROBE_DISABLE_EOS","0"),("VOXCPM2_PROBE_FULL_TRACE","0")] { command.env(key,value); }
         command.env("VOXCPM2_PROBE_PCM_DIR",&work).env("VOXCPM2_PROMPT_CACHE_DIR",work.join("cache"));
         #[cfg(windows)] command.creation_flags(0x08000000);
-        let mut child = match command.spawn() { Ok(c) => c, Err(e) => { let _ = fs::remove_dir_all(&work); let _ = tx.send(Event::Done(Err(format!("Could not start inference: {e}")))); return; } };
-        let graph_warning_seen = Arc::new(AtomicBool::new(false));
-        let stdout = relay(child.stdout.take().unwrap(), tx.clone(), Arc::clone(&graph_warning_seen));
-        let stderr = relay(child.stderr.take().unwrap(), tx.clone(), graph_warning_seen);
-        let result = loop {
-            if !matches!(cancel_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) { stop(&mut child); break None; }
-            match child.try_wait() { Ok(Some(status)) => break Some(if status.success() { if audition { Ok(None) } else { assemble_speech(&parts, &work, &output).and_then(|_| Take::read(output.clone(), seed, started.elapsed().as_secs_f32())).map(Some) } } else { Err(format!("Inference exited with {status}. See the engine log.")) }), Ok(None) => thread::sleep(Duration::from_millis(80)), Err(e) => { stop(&mut child); break Some(Err(e.to_string())); } }
-        };
-        let _ = stdout.join(); let _ = stderr.join();
-        if audition && matches!(&result, Some(Ok(None))) {
-            let log = fs::read_to_string(work.join("engine.log")).unwrap_or_default();
-            let ok = eos_by_block(&log, AUDITION_COUNT, settings.backend() == "cpu");
-            let mut takes = Vec::new();
-            for (i, finished) in ok.into_iter().enumerate() {
-                if !finished { continue; }
-                let path = output.with_extension(format!("audition-{i}.wav"));
-                if fs::rename(work.join("out").join(format!("{}.wav", speech_id(i))), &path).is_ok() {
-                    match Take::read(path.clone(), audition_seed(seed, i), started.elapsed().as_secs_f32()) {
-                        Ok(mut take) => { take.audition = true; takes.push(take); },
-                        Err(_) => { let _ = fs::remove_file(path); }
-                    }
-                }
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(Event::Done(Err(format!("Could not start inference: {e}. Diagnostics: {}", work.display()))));
+                return;
             }
-            if takes.is_empty() {
-                let _ = tx.send(Event::Done(Err(format!("No complete auditions. Diagnostics retained at {}", work.display()))));
+        };
+        let seen = Arc::new(AtomicBool::new(false));
+        let stdout = relay(child.stdout.take().unwrap(), log_tx.clone(), Arc::clone(&seen), Arc::clone(&dropped));
+        let stderr = relay(child.stderr.take().unwrap(), log_tx, seen, dropped);
+        let status = loop {
+            if cancelled.load(Ordering::Relaxed) { stop(&mut child); break Err("Generation cancelled.".into()); }
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break Ok(()),
+                Ok(Some(status)) => break Err(format!("Inference exited with {status}. See the engine log.")),
+                Ok(None) => thread::sleep(Duration::from_millis(80)),
+                Err(e) => { stop(&mut child); break Err(e.to_string()); }
+            }
+        };
+        let _ = stdout.join();
+        let _ = stderr.join();
+        let event = if cancelled.load(Ordering::Relaxed) {
+            Event::Cancelled
+        } else if let Err(e) = status {
+            Event::Done(Err(e))
+        } else if audition {
+            let takes = collect_auditions(&work, &output, seed, started.elapsed().as_secs_f32(), settings.backend() == "cpu", &cancelled);
+            if cancelled.load(Ordering::Relaxed) {
+                for take in takes { let _ = fs::remove_file(take.path); }
+                Event::Cancelled
+            } else if takes.is_empty() {
+                Event::Done(Err("No valid audition audio was produced.".into()))
             } else {
-                let _ = fs::remove_dir_all(&work);
-                let _ = tx.send(Event::Auditions(takes));
+                if takes.len() == AUDITION_COUNT && takes.iter().all(|t| t.eos_diagnostics.is_none()) { let _ = fs::remove_dir_all(&work); }
+                Event::Auditions(takes)
             }
-            return;
-        }
-        let result = match result {
-            Some(Ok(Some(mut take))) => {
-                record_eos_status(&mut take, &work, count);
-                if take.eos_diagnostics.is_none() { let _ = fs::remove_dir_all(&work); }
-                Some(Ok(Some(take)))
-            },
-            Some(Err(e)) => Some(Err(format!("{e} Diagnostics retained at {}", work.display()))),
-            other => { let _ = fs::remove_dir_all(&work); other },
+        } else {
+            let result = assemble_speech_cancellable(&parts, &work, &output, &cancelled)
+                .and_then(|_| Take::read_cancellable(output.clone(), seed, started.elapsed().as_secs_f32(), &cancelled));
+            if cancelled.load(Ordering::Relaxed) {
+                Event::Cancelled
+            } else {
+                Event::Done(result.map(|mut take| {
+                    record_eos_status(&mut take, &work, count);
+                    if take.eos_diagnostics.is_none() { let _ = fs::remove_dir_all(&work); }
+                    take
+                }))
+            }
         };
-        match result { Some(Ok(Some(take))) => { let _ = tx.send(Event::Done(Ok(take))); }, Some(Ok(None)) => { let _ = tx.send(Event::Done(Err("Missing generated take.".into()))); }, Some(Err(e)) => { let _ = fs::remove_file(output); let _ = tx.send(Event::Done(Err(e))); }, None => { let _ = fs::remove_file(output); let _ = tx.send(Event::Cancelled); } }
+        let event = match event {
+            Event::Cancelled => { let _ = fs::remove_file(&output); let _ = fs::remove_dir_all(&work); Event::Cancelled },
+            Event::Done(Err(e)) => { let _ = fs::remove_file(&output); Event::Done(Err(format!("{e} Diagnostics retained at {}", work.display()))) },
+            other => other,
+        };
+        let _ = tx.send(event);
     });
-    Job { rx, cancel, started, worker: Some(worker) }
+    Job { rx, logs, dropped_logs, cancel, started, worker: Some(worker) }
 }
 
 struct Player { sink: Sink, _stream: OutputStream }
@@ -436,8 +565,9 @@ impl App {
     }
     fn generate(&mut self) { self.start_generation(false); }
     fn start_generation(&mut self, audition: bool) {
+        if self.job.is_some() || self.setup.is_some() { return; }
         let mut settings = self.settings.clone();
-        if audition { settings.text = AUDITION_TEXT.into(); settings.reference.clear(); settings.reference_text.clear(); settings.delivery.clear(); }
+        if audition { settings.text = AUDITION_TEXT.into(); settings.reference.clear(); settings.reference_text.clear(); }
         if let Err(e) = settings.validate() { self.message = e; return; }
         // Sequence-file references are resolved relative to request.json by audio.cpp.
         // Use a normal absolute path (not Windows' canonicalize extended-length prefix).
@@ -457,15 +587,19 @@ impl App {
     }
     fn poll(&mut self) {
         let Some(job) = &self.job else { return; };
+        // Drain only a bounded queue each frame; terminal events use their own channel.
+        self.logs.extend(job.logs.try_iter().take(LIVE_LOG_CAPACITY));
+        let dropped = job.dropped_logs.swap(0, Ordering::Relaxed);
+        if dropped > 0 { self.logs.push(format!("[{dropped} live log lines omitted; see raw engine diagnostics if retained]")); }
+        if self.logs.len() > 2000 { self.logs.drain(..self.logs.len() - 2000); }
         let mut finished = false;
-        loop { match job.rx.try_recv() {
-            Ok(Event::Log(line)) => { self.logs.push(line); if self.logs.len() > 2000 { self.logs.drain(..500); } },
-            Ok(Event::Done(result)) => { finished = true; match result { Ok(take) => { self.message = if let Some(work) = &take.eos_diagnostics { format!("Audio generated; ending not verified. Preview before export. Diagnostics: {}", work.display()) } else { "Generation complete.".into() }; self.takes.push(take); self.selected = Some(self.takes.len()-1); self.player = None; }, Err(e) => { self.message = e; self.log_open = true; } } break; },
-            Ok(Event::Auditions(takes)) => { finished = true; let count = takes.len(); self.takes.extend(takes); self.selected = Some(self.takes.len()-1); self.player = None; self.message = format!("{count} voice auditions complete. Select a voice and lock it."); break; },
-            Ok(Event::Cancelled) => { finished = true; self.message = "Generation cancelled.".into(); break; },
-            Err(mpsc::TryRecvError::Empty) => break,
-            Err(mpsc::TryRecvError::Disconnected) => { finished = true; self.message = "Inference worker terminated unexpectedly.".into(); break; }
-        }}
+        match job.rx.try_recv() {
+            Ok(Event::Done(result)) => { finished = true; match result { Ok(take) => { self.message = if let Some(work) = &take.eos_diagnostics { format!("Audio generated; ending not verified. Preview before export. Diagnostics: {}", work.display()) } else { "Generation complete.".into() }; self.takes.push(take); self.selected = Some(self.takes.len()-1); self.player = None; }, Err(e) => { self.message = e; self.log_open = true; } } },
+            Ok(Event::Auditions(takes)) => { finished = true; let count = takes.len(); self.takes.extend(takes); self.selected = Some(self.takes.len()-1); self.player = None; self.message = if count == AUDITION_COUNT && self.takes[self.takes.len()-count..].iter().all(|t| t.eos_diagnostics.is_none()) { format!("{count} voice auditions complete. Select a voice and lock it.") } else { format!("{count}/{AUDITION_COUNT} voice auditions available. Check flagged endings before locking.") }; },
+            Ok(Event::Cancelled) => { finished = true; self.message = "Generation cancelled.".into(); },
+            Err(mpsc::TryRecvError::Empty) => {},
+            Err(mpsc::TryRecvError::Disconnected) => { finished = true; self.message = "Inference worker terminated unexpectedly.".into(); }
+        }
         if finished { self.job = None; self.cancelling = false; }
     }
     fn play(&mut self) {
@@ -607,7 +741,7 @@ impl App {
                     }
                     ui.label(RichText::new("Phonthera").size(23.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        muted(ui, "VoxCPM2 / Q8");
+                        muted(ui, format!("VoxCPM2 / {}", self.settings.backend().to_uppercase()));
                         ui.separator();
                         let ready = Path::new(&self.settings.engine).is_file() && Path::new(&self.settings.base).is_file();
                         let (status, color) = if self.setup.is_some() { ("Downloading", WARNING) } else if self.job.is_some() { ("Generating", ACCENT) } else if ready { ("Ready", ACCENT) } else { ("Setup required", WARNING) };
@@ -631,6 +765,11 @@ impl App {
                     section(ui, "Generation");
                     ui.add_space(4.0);
                     ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Fast").on_hover_text("8 diffusion steps").clicked() { self.settings.steps = 8; }
+                            if ui.small_button("Balanced").on_hover_text("16 diffusion steps").clicked() { self.settings.steps = 16; }
+                            if ui.small_button("Quality").on_hover_text("24 diffusion steps").clicked() { self.settings.steps = 24; }
+                        });
                         muted(ui, "Diffusion steps");
                         ui.add(egui::Slider::new(&mut self.settings.steps, 4..=30));
                         muted(ui, "Guidance (CFG)");
@@ -709,7 +848,7 @@ impl App {
                         ui.spinner();
                         ui.label(format!("Generating / {:.1}s", job.started.elapsed().as_secs_f32()));
                         if ui.add_enabled(!self.cancelling, egui::Button::new(if self.cancelling { "Cancelling..." } else { "Cancel" })).clicked() {
-                            let _ = job.cancel.send(());
+                            job.cancel.store(true, Ordering::Relaxed);
                             self.cancelling = true;
                         }
                     } else if self.setup_needed() && Path::new("setup.ps1").is_file() {
@@ -911,19 +1050,44 @@ mod tests {
 
     #[test] fn cuda_graph_warning_is_deduplicated_across_streams_per_run() {
         for _ in 0..2 {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(LIVE_LOG_CAPACITY);
             let seen = Arc::new(AtomicBool::new(false));
-            let stdout = relay(std::io::Cursor::new(format!("{CUDA_GRAPH_WARNING}\n{CUDA_GRAPH_WARNING}\nrequest_id=speech\n")), tx.clone(), Arc::clone(&seen));
-            let stderr = relay(std::io::Cursor::new(format!("{CUDA_GRAPH_WARNING}\nother engine warning\nother engine warning\n")), tx, seen);
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let stdout = relay(std::io::Cursor::new(format!("{CUDA_GRAPH_WARNING}\n{CUDA_GRAPH_WARNING}\nrequest_id=speech\n")), tx.clone(), Arc::clone(&seen), Arc::clone(&dropped));
+            let stderr = relay(std::io::Cursor::new(format!("{CUDA_GRAPH_WARNING}\nother engine warning\nother engine warning\n")), tx, seen, dropped);
             stdout.join().unwrap();
             stderr.join().unwrap();
-            let lines: Vec<String> = rx.try_iter().filter_map(|event| if let Event::Log(line) = event { Some(line) } else { None }).collect();
+            let lines: Vec<String> = rx.try_iter().collect();
             assert_eq!(lines.iter().filter(|line| line.as_str() == CUDA_GRAPH_WARNING).count(), 1);
             assert_eq!(lines.iter().filter(|line| line.as_str() == "other engine warning").count(), 2);
             assert!(lines.iter().any(|line| line == "request_id=speech"));
         }
     }
 
+    #[test] fn log_relay_drains_invalid_utf8_and_never_blocks_when_full() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let input = vec![0xff, b'\n', b'a', b'\n', b'b', b'\n', b'c', b'\n'];
+        relay(std::io::Cursor::new(input), tx, Arc::new(AtomicBool::new(false)), Arc::clone(&dropped)).join().unwrap();
+        let lines: Vec<_> = rx.try_iter().collect();
+        assert_eq!(lines, vec!["�", "a"]);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    }
+    #[test] fn auto_token_budget_ignores_voice_description() {
+        let mut s = Settings::default();
+        s.text = "Hello.".into();
+        let before = s.request(42)["requests"][0]["max_tokens"].clone();
+        s.voice = "Detailed voice description. ".repeat(100);
+        assert_eq!(s.request(42)["requests"][0]["max_tokens"], before);
+        s.max_steps = 123;
+        assert_eq!(s.request(42)["requests"][0]["max_tokens"], 123);
+    }
+    #[test] fn cancellation_is_observed_before_audio_processing() {
+        let flag = AtomicBool::new(true);
+        let path = Path::new("does-not-exist.wav");
+        assert_eq!(Take::read_cancellable(path.to_path_buf(), 42, 0.0, &flag).err().as_deref(), Some("Generation cancelled."));
+        assert_eq!(assemble_speech_cancellable(&parse_script("Hello.").unwrap(), Path::new("."), path, &flag).err().as_deref(), Some("Generation cancelled."));
+    }
     #[test] fn native_prompt() { let mut s=Settings::default(); s.voice="Dry sarcasm".into(); s.delivery.clear(); s.text="Hello.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello."); s.voice.clear(); assert_eq!(s.prompt(),"Hello."); }
     #[test] fn design_prompt_preserves_conditioning_and_normalizes_layout() { let mut s=Settings::default(); s.voice="Dry\n sarcasm".into(); s.delivery.clear(); s.text="Hello.\n\nOne Piece.\nGoodbye.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello. One Piece. Goodbye."); }
     #[test] fn delivery_and_native_tags() {

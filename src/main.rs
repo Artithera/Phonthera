@@ -409,6 +409,14 @@ impl App {
         let mut settings = self.settings.clone();
         if audition { settings.text = AUDITION_TEXT.into(); settings.reference.clear(); settings.reference_text.clear(); settings.delivery.clear(); }
         if let Err(e) = settings.validate() { self.message = e; return; }
+        // Sequence-file references are resolved relative to request.json by audio.cpp.
+        // Use a normal absolute path (not Windows' canonicalize extended-length prefix).
+        if !settings.reference.trim().is_empty() {
+            match std::path::absolute(&settings.reference) {
+                Ok(path) => settings.reference = path.to_string_lossy().into_owned(),
+                Err(e) => { self.message = format!("Could not resolve reference WAV path: {e}"); return; }
+            }
+        }
         let output_dir = PathBuf::from("takes");
         if let Err(e) = fs::create_dir_all(&output_dir) { self.message = e.to_string(); return; }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -892,6 +900,21 @@ mod tests {
         assert!(samples[144480..].iter().any(|&x| x != 0));
         drop(reader);
         fs::remove_dir_all(work).unwrap();
+    }
+    #[test] fn reference_paths_resolve_outside_request_directory() {
+        let mut s = Settings::default();
+        let relative = Path::new("takes").join("voice.wav");
+        let expected = std::env::current_dir().unwrap().join(&relative);
+        let resolved = std::path::absolute(&relative).unwrap();
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, expected);
+        s.reference = resolved.to_string_lossy().into_owned();
+        s.reference_text = "Reference words.".into();
+        let r = s.request(42);
+        for field in ["audio", "voice_ref"] {
+            let value = r["requests"][0][field].as_str().unwrap();
+            assert_eq!(Path::new(value), expected.as_path());
+        }
     }
     #[test] fn reference_only_does_not_redesign_speaker() {
         let mut s = Settings::default();

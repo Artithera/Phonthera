@@ -48,13 +48,15 @@ const WARNING: Color32 = Color32::from_rgb(242, 187, 111);
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
-    engine: String, base: String, text: String, voice: String, delivery: String,
+    engine: String, base: String, text: String, voice: String,
+    #[serde(default)]
+    delivery: String,
     reference: String, reference_text: String, cpu: bool, steps: u32, cfg: f32,
     seed: u32, random_seed: bool, max_steps: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: String::new(), reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0 }
+        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: EXPRESSIVE.into(), reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0 }
     }
 }
 impl Settings {
@@ -642,8 +644,8 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn native_prompt() { let mut s=Settings::default(); s.voice="Dry sarcasm".into(); s.text="Hello.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello."); s.voice.clear(); assert_eq!(s.prompt(),"Hello."); }
-    #[test] fn design_prompt_preserves_conditioning_and_normalizes_layout() { let mut s=Settings::default(); s.voice="Dry\n sarcasm".into(); s.text="Hello.\n\nOne Piece.\nGoodbye.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello. One Piece. Goodbye."); }
+    #[test] fn native_prompt() { let mut s=Settings::default(); s.voice="Dry sarcasm".into(); s.delivery.clear(); s.text="Hello.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello."); s.voice.clear(); assert_eq!(s.prompt(),"Hello."); }
+    #[test] fn design_prompt_preserves_conditioning_and_normalizes_layout() { let mut s=Settings::default(); s.voice="Dry\n sarcasm".into(); s.delivery.clear(); s.text="Hello.\n\nOne Piece.\nGoodbye.".into(); assert_eq!(s.prompt(),"(Dry sarcasm)Hello. One Piece. Goodbye."); }
     #[test] fn delivery_and_native_tags() {
         let mut s = Settings::default();
         s.voice = "Young woman".into();

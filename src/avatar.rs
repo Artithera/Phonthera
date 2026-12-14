@@ -17,8 +17,58 @@ use std::os::windows::process::CommandExt;
 
 const ROOT: &str = "avatar-runtime";
 const NATIVE_FPS: u32 = 25;
-const MAX_SECONDS: f64 = 30.0;
-const MAX_RAW_BYTES: u64 = 3_000_000_000;
+// Automatic prosody gestures require offline inference and whole-clip statistics.
+const OFFLINE_GESTURE_SECONDS: f64 = 30.0;
+const DISK_RESERVE: u64 = 1 << 30;
+const MAX_FRAME_COUNT: u64 = 1_000_000; // six-digit engine frame indices
+
+fn render_mode(seconds: f64, gestures: bool) -> Result<&'static str, String> {
+    if gestures {
+        if seconds > OFFLINE_GESTURE_SECONDS {
+            return Err("Automatic prosody gestures require offline inference. Disable Automatic prosody gestures for longer clips; lip sync, blinking and head motion remain enabled.".into());
+        }
+        Ok("offline")
+    } else {
+        Ok("streaming")
+    }
+}
+
+fn storage_required(w: u32, h: u32, seconds: f64, format: Format) -> Result<u64, String> {
+    let frames = (seconds * f64::from(NATIVE_FPS)).ceil() as u64 + 8;
+    if frames > MAX_FRAME_COUNT { return Err("Narration exceeds the engine's six-digit frame sequence capacity.".into()); }
+    let raw = frames * u64::from(w) * u64::from(h) * 3;
+    // Account for encoded output, filesystem overhead, resampled audio and free-space reserve.
+    let headroom = if format == Format::Gif { raw } else { raw / 4 };
+    Ok(raw.saturating_add(headroom).saturating_add(DISK_RESERVE))
+}
+
+#[cfg(windows)]
+fn disk_available(path: &Path) -> Result<u64, String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(directory: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut available = 0_u64;
+    // SAFETY: the path is NUL-terminated and available points to writable u64 storage.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if ok == 0 { return Err(format!("Could not query free disk space: {}", std::io::Error::last_os_error())); }
+    Ok(available)
+}
+
+#[cfg(not(windows))]
+fn disk_available(_path: &Path) -> Result<u64, String> {
+    Err("Native avatar rendering is currently supported on Windows only.".into())
+}
+
+fn require_disk(path: &Path, required: u64) -> Result<(), String> {
+    let available = disk_available(path)?;
+    if available < required {
+        return Err(format!("Insufficient free disk space for this render: {:.1} GiB required (including reserve), {:.1} GiB available. Choose a lower resolution or free disk space.", required as f64 / (1u64 << 30) as f64, available as f64 / (1u64 << 30) as f64));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Backend { Cuda, Vulkan, Cpu }
@@ -124,10 +174,19 @@ fn run(command: &mut Command, work: &Path, stage: &str, flag: &AtomicBool, tree:
     command.stdout(File::create(&stdout).map_err(|e| e.to_string())?)
         .stderr(File::create(&stderr).map_err(|e| e.to_string())?);
     let mut child = command.spawn().map_err(|e| format!("{stage}: {e}"))?;
+    let monitor_disk = matches!(stage, "inference" | "encode" | "palette");
+    let mut last_disk_check = Instant::now();
     loop {
         if flag.load(Ordering::Relaxed) {
             terminate(&mut child, tree);
             return Err("Cancelled.".into());
+        }
+        if monitor_disk && last_disk_check.elapsed() >= Duration::from_secs(1) {
+            if let Err(e) = require_disk(work, DISK_RESERVE) {
+                terminate(&mut child, tree);
+                return Err(e);
+            }
+            last_disk_check = Instant::now();
         }
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(stdout),
@@ -155,9 +214,6 @@ fn audio_duration(path: &Path) -> Result<f64, String> {
         return Err("Use a nonempty mono or stereo WAV.".into());
     }
     let seconds = f64::from(wav.duration()) / f64::from(spec.sample_rate);
-    if seconds > MAX_SECONDS {
-        return Err(format!("This initial renderer supports clips up to {MAX_SECONDS:.0} seconds to bound memory and temporary storage."));
-    }
     if seconds < 0.20 { return Err("Use at least 200 ms of audio.".into()); }
     Ok(seconds)
 }
@@ -201,20 +257,28 @@ fn raw_frames(dir: &Path, w: u32, h: u32, seconds: f64) -> Result<usize, String>
     if frames.is_empty() || frames.iter().enumerate().any(|(i, &n)| i != n) {
         return Err("The engine returned no frames or a non-contiguous frame sequence.".into());
     }
-    if frames.len() as u64 * size > MAX_RAW_BYTES { return Err("Raw video exceeds the storage limit.".into()); }
     if (frames.len() as f64 / f64::from(NATIVE_FPS) - seconds).abs() > 0.25 {
         return Err(format!("Engine returned {} frames for {seconds:.2}s audio; refusing a desynchronized export.", frames.len()));
     }
     Ok(frames.len())
 }
+fn gif_filter(settings: &AvatarSettings) -> String {
+    let fps = format!("fps={}", settings.fps);
+    if settings.green_screen { format!("{fps},format=rgba,colorkey=0x00ff00:{:.3}:0.04", settings.key_similarity) }
+    else { fps }
+}
+
+fn raw_input(command: &mut Command, frames: &Path, w: u32, h: u32) {
+    command.args(["-nostdin", "-v", "error", "-y", "-f", "image2", "-c:v", "rawvideo", "-pixel_format", "rgb24", "-video_size"])
+        .arg(format!("{w}x{h}")).args(["-framerate", "25", "-start_number", "0", "-i"])
+        .arg(frames.join("talkinghead_video_%06d.rgb"));
+}
+
 fn codec_args(settings: &AvatarSettings) -> Vec<String> {
     let fps = format!("fps={}", settings.fps);
     let mut args = Vec::new();
     if settings.format == Format::Gif {
-        let key = if settings.green_screen {
-            format!(",format=rgba,colorkey=0x00ff00:{:.3}:0.04", settings.key_similarity)
-        } else { String::new() };
-        args.extend(["-filter_complex".into(), format!("[0:v]{fps}{key},split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse=dither=sierra2_4a:alpha_threshold=128"), "-an".into(), "-loop".into(), "0".into()]);
+        args.extend(["-filter_complex".into(), format!("[0:v]{}[v];[v][1:v]paletteuse=dither=sierra2_4a:alpha_threshold=128", gif_filter(settings)), "-an".into(), "-loop".into(), "0".into()]);
         return args;
     }
     args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into()]);
@@ -255,6 +319,7 @@ impl Drop for Work {
 fn render(settings: &AvatarSettings, image: &Path, audio: &Path, work: &Path, flag: &AtomicBool, tx: &mpsc::Sender<Event>) -> Result<Video, String> {
     let started = Instant::now();
     let seconds = audio_duration(audio)?;
+    let mode = render_mode(seconds, settings.gestures)?;
     let engine = absolute(&settings.engine())?;
     let model = absolute(&settings.model())?;
     let encoder = absolute(&ffmpeg("ffmpeg"))?;
@@ -275,17 +340,17 @@ fn render(settings: &AvatarSettings, image: &Path, audio: &Path, work: &Path, fl
     run(&mut prepare, work, "portrait", flag, false)?;
     let dimensions = probe(&prober, &portrait, work, "portrait-probe", flag)?;
     let (w, h) = read_dimensions(&dimensions)?;
-    let estimated_bytes = (seconds * 25.0).ceil() as u64 * u64::from(w) * u64::from(h) * 3;
-    if estimated_bytes > MAX_RAW_BYTES { return Err("Choose a smaller resolution or shorter narration (3 GB temporary-frame limit).".into()); }
+    let required = storage_required(w, h, seconds, settings.format)?;
+    require_disk(work, required)?;
     let speech = work.join("speech.wav");
     run(Command::new(&encoder).args(["-nostdin", "-v", "error", "-y", "-i"]).arg(audio)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]).arg(&speech),
         work, "audio", flag, false)?;
-    let _ = tx.send(Event::Stage("Animating portrait (25 native FPS)".into()));
+    let _ = tx.send(Event::Stage(format!("Animating portrait ({mode}, 25 native FPS)")));
     let mut cmd = Command::new(&engine);
     // Keep model/runtime separate from the pinned TTS engine; use GGML rather than
     // the optional cuDNN F16 renderer on Pascal. No cloud services are involved.
-    cmd.current_dir(work).args(["--family", "talkinghead", "--task", "gen", "--backend", settings.backend.key(), "--threads", "4", "--model"])
+    cmd.current_dir(work).args(["--family", "talkinghead", "--task", "gen", "--mode", mode, "--backend", settings.backend.key(), "--threads", "4", "--model"])
         .arg(model).arg("--audio").arg(&speech)
         .arg("--request-option").arg(format!("reference_image_file={}", portrait.display()))
         .args(["--request-option", "paste_back=true", "--request-option", "relative_motion=true"])
@@ -303,10 +368,17 @@ fn render(settings: &AvatarSettings, image: &Path, audio: &Path, work: &Path, fl
     let _ = tx.send(Event::Stage(format!("Encoding {} FPS {}", settings.fps, settings.format.ext().to_uppercase())));
     let output = work.join(format!("animation.{}", settings.format.ext()));
     let mut encode = Command::new(&encoder);
-    encode.args(["-nostdin", "-v", "error", "-y", "-f", "image2", "-c:v", "rawvideo", "-pixel_format", "rgb24", "-video_size"])
-        .arg(format!("{w}x{h}")).args(["-framerate", "25", "-start_number", "0", "-i"])
-        .arg(frames.join("talkinghead_video_%06d.rgb"));
-    if settings.format != Format::Gif { encode.arg("-i").arg(audio); }
+    raw_input(&mut encode, &frames, w, h);
+    if settings.format == Format::Gif {
+        // Two passes prevent the split/palettegen graph from buffering the whole clip.
+        let palette = work.join("palette.png");
+        let mut cmd = Command::new(&encoder);
+        raw_input(&mut cmd, &frames, w, h);
+        cmd.arg("-vf").arg(format!("{},palettegen=reserve_transparent=1", gif_filter(settings)))
+            .args(["-frames:v", "1", "-update", "1"]).arg(&palette);
+        run(&mut cmd, work, "palette", flag, false)?;
+        encode.arg("-i").arg(&palette);
+    } else { encode.arg("-i").arg(audio); }
     encode.args(codec_args(settings)).arg(&output);
     run(&mut encode, work, "encode", flag, false)?;
     let metadata = probe(&prober, &output, work, "video-probe", flag)?;
@@ -323,6 +395,7 @@ fn render(settings: &AvatarSettings, image: &Path, audio: &Path, work: &Path, fl
     fs::remove_dir_all(&frames).map_err(|e| format!("Video encoded, but temporary frames could not be removed: {e}"))?;
     let _ = fs::remove_file(portrait);
     let _ = fs::remove_file(speech);
+    let _ = fs::remove_file(work.join("palette.png"));
     Ok(Video { path: output, format: settings.format, frames: count, elapsed: started.elapsed().as_secs_f32() })
 }
 fn start(settings: AvatarSettings, input: Option<(PathBuf, PathBuf)>) -> Work {
@@ -403,7 +476,8 @@ impl AvatarState {
             let audio = if self.settings.use_take {
                 absolute(take.ok_or("Select a narration take or import a WAV.")?)?
             } else { input_path(&self.settings.audio, "narration WAV")? };
-            audio_duration(&audio)?;
+            let seconds = audio_duration(&audio)?;
+            render_mode(seconds, self.settings.gestures)?;
             if !self.settings.ready() { return Err("Install the selected avatar runtime first.".into()); }
             Ok((image, audio))
         })();
@@ -466,7 +540,7 @@ impl AvatarState {
                     ui.add(egui::Slider::new(&mut self.settings.head_motion, 0.0..=1.0).text("Head movement"));
                     ui.add(egui::Slider::new(&mut self.settings.fade, 0.0..=1.0).text("Expression fade (s)"));
                     ui.checkbox(&mut self.settings.eyes, "Animate blinking and gaze");
-                    ui.checkbox(&mut self.settings.gestures, "Automatic prosody gestures");
+                    ui.checkbox(&mut self.settings.gestures, "Automatic prosody gestures").on_hover_text("Offline mode, up to 30 seconds. Disable for long-form streaming; normal head motion and blinking still work.");
                     ui.horizontal(|ui| { ui.label("Motion seed"); ui.add(egui::DragValue::new(&mut self.settings.seed).range(0..=i32::MAX as u32)); });
                     ui.separator();
                     section(ui, "Renderer & export");
@@ -494,7 +568,7 @@ impl AvatarState {
                         if self.settings.green_screen { ui.add(egui::Slider::new(&mut self.settings.key_similarity, 0.01..=0.4).text("Key tolerance")); }
                     });
                     if self.settings.format == Format::Mp4 && self.settings.green_screen { self.settings.green_screen = false; }
-                    muted(ui, "Initial clip limit: 30 seconds. Full renderer and 768px recommended; Pascal performance is not yet measured.");
+                    muted(ui, "Long-form streaming uses available disk space. Automatic prosody gestures require short offline clips.");
                     if self.settings.ready() {
                         ui.horizontal_wrapped(|ui| {
                             if ui.add(primary("Generate animation")).clicked() { self.launch(take); }
@@ -613,6 +687,19 @@ mod tests {
         println!("Native avatar smoke: {} frames, {} distinct decoded frame hashes, {:.2}s processing", video.frames, hashes.len(), video.elapsed);
     }
     #[test]
+    fn long_form_mode_and_storage_budget() {
+        assert_eq!(render_mode(180.0, false).unwrap(), "streaming");
+        assert_eq!(render_mode(1.5, false).unwrap(), "streaming");
+        assert_eq!(render_mode(10.0, true).unwrap(), "offline");
+        assert!(render_mode(180.0, true).is_err());
+        let short = storage_required(768, 432, 30.0, Format::Mp4).unwrap();
+        let long = storage_required(768, 432, 180.0, Format::Mp4).unwrap();
+        assert!(long > short && long > 3_000_000_000);
+        assert!(storage_required(512, 288, 180.0, Format::Mp4).unwrap() < long);
+        assert!(storage_required(768, 432, 180.0, Format::Gif).unwrap() > long);
+        assert!(storage_required(768, 432, 50_000.0, Format::Mp4).is_err());
+    }
+    #[test]
     fn wav_duration_gate() {
         let dir = temp();
         let path = dir.join("audio.wav");
@@ -621,6 +708,10 @@ mod tests {
         for _ in 0..16000 { writer.write_sample(1000i16).unwrap(); }
         writer.finalize().unwrap();
         assert_eq!(audio_duration(&path).unwrap(), 1.0);
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..(16000 * 31) { writer.write_sample(1000i16).unwrap(); }
+        writer.finalize().unwrap();
+        assert_eq!(audio_duration(&path).unwrap(), 31.0);
         fs::remove_dir_all(dir).unwrap();
     }
 }

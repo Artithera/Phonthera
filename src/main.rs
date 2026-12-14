@@ -10,8 +10,17 @@ use std::os::windows::process::CommandExt;
 const SCRIPT: &str = "Anime fans when you ask them for recommendations:\n\nAttack on Titan.\nOne Piece.\nDemon Slayer.\nJujutsu Kaisen.\n\nPlease stop recommending anime to people.";
 const LEGACY_VOICE: &str = "Young American woman in her early twenties, slightly husky mid-low voice, natural conversational delivery, subtle vocal fry, dry sarcasm and restrained irritation, increasingly unimpressed, deadpan punchline, casual smartphone narration.";
 const PREVIOUS_VOICE: &str = "Native American English woman in her twenties with a slightly husky mid-low voice. Natural conversational pace, dry sarcasm and a deadpan delivery. Clear studio recording, no background noise.";
-const VOICE: &str = "American English-speaking woman in her twenties with a slightly husky mid-low voice.";
-const EXPRESSIVE: &str = "Animated conversational sarcasm, playful mockery escalating to audible exasperation, expressive pitch and stress, natural audible breaths and a pointed final punchline.";
+const LAST_VOICE: &str = "American English-speaking woman in her twenties with a slightly husky mid-low voice.";
+const VOICE: &str = "Young adult woman, conversational American English, warm clear mid-register speaking voice.";
+const VOICE_PRESETS: &[(&str, &str)] = &[
+    ("Casual", VOICE),
+    ("Bright", "Young adult woman with a bright, light American English speaking voice."),
+    ("Relaxed", "Adult woman with a soft, relaxed mid-register American English speaking voice."),
+    ("Confident", "Adult woman with a clear, confident, naturally resonant American English speaking voice."),
+    ("Low and mellow", "Adult woman with a mellow lower-register American English speaking voice."),
+];
+const LAST_DELIVERY: &str = "Animated conversational sarcasm, playful mockery escalating to audible exasperation, expressive pitch and stress, natural audible breaths and a pointed final punchline.";
+const EXPRESSIVE: &str = "Casually teasing a friend, with spontaneous conversational intonation, relaxed connected speech and a genuinely exasperated final sentence. Not a presenter or announcer.";
 const EXPRESSIVE_SCRIPT: &str = "Anime fans when you ask them for recommendations:\n\nAttack on Titan. One Piece. Demon Slayer. Jujutsu Kaisen.\n\n[sigh] Please stop recommending anime to people.";
 const DELIVERY_PRESETS: &[(&str, &str)] = &[
     ("Natural", "Spontaneous conversational delivery with natural pitch variation, expressive stress and audible breaths."),
@@ -35,6 +44,57 @@ const VOCAL_TAGS: &[(&str, &str, &str)] = &[
     ("Breath", "[breath]", "Experimental: explicit breath cue; may be ignored or spoken by this model"),
 ];
 const TEXT_CHUNK_SIZE: u32 = 2048;
+const SAMPLE_RATE: u32 = 48000;
+
+#[derive(Debug, PartialEq)]
+enum ScriptPart { Speech(String), Wait(u32) }
+
+fn parse_script(text: &str) -> Result<Vec<ScriptPart>, String> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    let mut speech = String::new();
+    let mut total_wait = 0_u64;
+    while let Some(start) = rest.find('[') {
+        speech.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest.find(']') else {
+            if rest[1..].trim_start().split_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("wait")) {
+                return Err("Unclosed wait tag. Use [wait 3s].".into());
+            }
+            break;
+        };
+        let tag = rest[1..end].trim();
+        let mut words = tag.splitn(2, char::is_whitespace);
+        if words.next().is_some_and(|s| s.eq_ignore_ascii_case("wait")) {
+            let value = words.next().unwrap_or("").trim().to_ascii_lowercase();
+            let seconds = if let Some(ms) = value.strip_suffix("ms") {
+                ms.trim().parse::<f64>().ok().map(|n| n / 1000.0)
+            } else {
+                value.strip_suffix('s').and_then(|n| n.trim().parse::<f64>().ok())
+            }.filter(|n| n.is_finite() && *n > 0.0 && *n <= 300.0)
+                .ok_or_else(|| format!("Invalid wait [{tag}]. Use 0–300 seconds, e.g. [wait 3s] or [wait 500ms]."))?;
+            if !speech.trim().is_empty() { parts.push(ScriptPart::Speech(speech.trim().to_owned())); }
+            speech.clear();
+            let samples = (seconds * f64::from(SAMPLE_RATE)).round().max(1.0) as u32;
+            total_wait += u64::from(samples);
+            if total_wait > u64::from(SAMPLE_RATE) * 1800 { return Err("Total waits exceed 30 minutes.".into()); }
+            parts.push(ScriptPart::Wait(samples));
+        } else {
+            speech.push_str(&rest[..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    speech.push_str(rest);
+    if !speech.trim().is_empty() { parts.push(ScriptPart::Speech(speech.trim().to_owned())); }
+    if !parts.iter().any(|p| matches!(p, ScriptPart::Speech(_))) {
+        return Err("Enter narration text, not only waits.".into());
+    }
+    Ok(parts)
+}
+
+fn speech_id(index: usize) -> String {
+    if index == 0 { "speech".into() } else { format!("speech-{index}") }
+}
 const ACCENT: Color32 = Color32::from_rgb(108, 224, 183);
 const BACKGROUND: Color32 = Color32::from_rgb(13, 15, 18);
 const PANEL: Color32 = Color32::from_rgb(19, 22, 26);
@@ -61,7 +121,7 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&self) -> Result<(), String> {
-        if self.text.trim().is_empty() { return Err("Enter narration text.".into()); }
+        parse_script(&self.text)?;
         for (name, path) in [("Inference executable", &self.engine), ("VoxCPM2 GGUF", &self.base)] {
             if !Path::new(path).is_file() { return Err(format!("{name} not found: {path}")); }
         }
@@ -69,25 +129,32 @@ impl Settings {
         if [&self.voice, &self.delivery].iter().any(|s| s.contains('(') || s.contains(')')) { return Err("Remove parentheses from voice and delivery instructions; they are reserved by VoxCPM2.".into()); }
         Ok(())
     }
-    fn prompt(&self) -> String {
+    #[cfg(test)]
+    fn prompt(&self) -> String { self.prompt_for(&self.text) }
+    fn prompt_for(&self, speech: &str) -> String {
         let control = [&self.voice, &self.delivery].into_iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
-        let text = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = speech.split_whitespace().collect::<Vec<_>>().join(" ");
         if control.is_empty() { text } else { format!("({control}){text}") }
     }
     fn backend(&self) -> &'static str {
         if self.cpu { return "cpu"; }
         if fs::read_to_string(Path::new(&self.engine).parent().unwrap_or(Path::new("backend")).join("backend-kind.txt")).is_ok_and(|s| s.trim() == "vulkan") { "vulkan" } else { "cuda" }
     }
-    fn request(&self, seed: u32) -> serde_json::Value {
-        let text = self.prompt();
+    #[cfg(test)]
+    fn request(&self, seed: u32) -> serde_json::Value { self.request_for(seed, &parse_script(&self.text).unwrap()) }
+    fn request_for(&self, seed: u32, parts: &[ScriptPart]) -> serde_json::Value {
+        let requests: Vec<_> = parts.iter().filter_map(|part| match part { ScriptPart::Speech(text) => Some(text), ScriptPart::Wait(_) => None }).enumerate().map(|(index, speech)| {
+        let text = self.prompt_for(speech);
         let limit = if self.max_steps == 0 { (80 + text.chars().count() * 12 / 10).min(2000) as u32 } else { self.max_steps };
-        let mut request = serde_json::json!({"id":"speech","text":text,"seed":seed,"num_inference_steps":self.steps,"guidance_scale":self.cfg,"text_chunk_size":TEXT_CHUNK_SIZE,"max_tokens":limit});
+        let mut request = serde_json::json!({"id":speech_id(index),"text":text,"seed":seed,"num_inference_steps":self.steps,"guidance_scale":self.cfg,"text_chunk_size":TEXT_CHUNK_SIZE,"max_tokens":limit});
         if !self.reference.trim().is_empty() {
             request["audio"] = serde_json::json!(self.reference);
             request["voice_ref"] = serde_json::json!(self.reference);
             request["reference_text"] = serde_json::json!(self.reference_text.trim());
         }
-        serde_json::json!({"requests":[request]})
+        request
+        }).collect();
+        serde_json::json!({"requests":requests})
     }
     fn args(&self, work: &Path) -> Vec<String> {
         vec!["--model".into(),self.base.clone(),"--task".into(),"tts".into(),"--backend".into(),self.backend().into(),"--threads".into(),"4".into(),"--request-sequence".into(),work.join("request.json").to_string_lossy().into_owned(),"--session-option".into(),"voxcpm2.audiovae_encoder_sample_capacity=576000".into(),"--out-dir".into(),work.join("out").to_string_lossy().into_owned(),"--batch-manifest-out".into(),work.join("manifest.json").to_string_lossy().into_owned(),"--log".into(),"--log-file".into(),work.join("engine.log").to_string_lossy().into_owned(),"--metrics".into()]
@@ -111,6 +178,45 @@ impl Take {
     }
 }
 
+fn assemble_speech(parts: &[ScriptPart], work: &Path, output: &Path) -> Result<(), String> {
+    if matches!(parts, [ScriptPart::Speech(_)]) {
+        return fs::rename(work.join("out/speech.wav"), output).map_err(|e| format!("Engine did not produce speech.wav: {e}"));
+    }
+    let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut writer = hound::WavWriter::create(output, spec).map_err(|e| e.to_string())?;
+    let mut index = 0;
+    for part in parts {
+        match part {
+            ScriptPart::Wait(samples) => {
+                for _ in 0..*samples { writer.write_sample(0_i16).map_err(|e| e.to_string())?; }
+            }
+            ScriptPart::Speech(_) => {
+                let mut reader = hound::WavReader::open(work.join("out").join(format!("{}.wav", speech_id(index)))).map_err(|e| format!("Missing speech segment {}: {e}", index + 1))?;
+                let spec = reader.spec();
+                if spec.channels != 1 || spec.sample_rate != SAMPLE_RATE || reader.len() == 0 {
+                    return Err(format!("Unexpected audio format in segment {}", index + 1));
+                }
+                let length = reader.len() as usize;
+                let fade = |i: usize| (i.min(length.saturating_sub(1 + i)) as f32 / 240.0).min(1.0);
+                let mut write = |i: usize, sample: f32| -> Result<(), String> {
+                    if !sample.is_finite() { return Err("Invalid generated audio sample.".into()); }
+                    let pcm = (sample.clamp(-1.0, 1.0) * fade(i) * 32767.0).round() as i16;
+                    writer.write_sample(pcm).map_err(|e| e.to_string())
+                };
+                match spec.sample_format {
+                    hound::SampleFormat::Float => for (i, sample) in reader.samples::<f32>().enumerate() { write(i, sample.map_err(|e| e.to_string())?)?; },
+                    hound::SampleFormat::Int => {
+                        let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1);
+                        for (i, sample) in reader.samples::<i32>().enumerate() { write(i, sample.map_err(|e| e.to_string())? as f32 / scale)?; }
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    writer.finalize().map_err(|e| e.to_string())
+}
+
 enum Event { Log(String), Done(Result<Take, String>), Cancelled }
 struct Job { rx: Receiver<Event>, cancel: Sender<()>, started: Instant, worker: Option<thread::JoinHandle<()>> }
 impl Drop for Job { fn drop(&mut self) { let _ = self.cancel.send(()); if let Some(worker) = self.worker.take() { let _ = worker.join(); } } }
@@ -122,7 +228,9 @@ fn launch(settings: Settings, output: PathBuf, seed: u32) -> Job {
     let (tx, rx) = mpsc::channel(); let (cancel, cancel_rx) = mpsc::channel(); let started = Instant::now();
     let worker = thread::spawn(move || {
         let work = output.with_extension("work");
-        if let Err(e) = fs::create_dir(&work).and_then(|_| fs::write(work.join("request.json"), settings.request(seed).to_string())) {
+        let parts = match parse_script(&settings.text) { Ok(parts) => parts, Err(e) => { let _ = tx.send(Event::Done(Err(e))); return; } };
+        let count = parts.iter().filter(|p| matches!(p, ScriptPart::Speech(_))).count();
+        if let Err(e) = fs::create_dir(&work).and_then(|_| fs::write(work.join("request.json"), settings.request_for(seed, &parts).to_string())) {
             let _ = fs::remove_dir_all(&work);
             let _ = tx.send(Event::Done(Err(format!("Could not prepare inference: {e}")))); return;
         }
@@ -135,11 +243,11 @@ fn launch(settings: Settings, output: PathBuf, seed: u32) -> Job {
         let stdout = relay(child.stdout.take().unwrap(), tx.clone()); let stderr = relay(child.stderr.take().unwrap(), tx.clone());
         let result = loop {
             if !matches!(cancel_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) { stop(&mut child); break None; }
-            match child.try_wait() { Ok(Some(status)) => break Some(if status.success() { fs::rename(work.join("out/speech.wav"), &output).map_err(|e| format!("Engine did not produce speech.wav: {e}")).and_then(|_| Take::read(output.clone(), seed, started.elapsed().as_secs_f32())) } else { Err(format!("Inference exited with {status}. See the engine log.")) }), Ok(None) => thread::sleep(Duration::from_millis(80)), Err(e) => { stop(&mut child); break Some(Err(e.to_string())); } }
+            match child.try_wait() { Ok(Some(status)) => break Some(if status.success() { assemble_speech(&parts, &work, &output).and_then(|_| Take::read(output.clone(), seed, started.elapsed().as_secs_f32())) } else { Err(format!("Inference exited with {status}. See the engine log.")) }), Ok(None) => thread::sleep(Duration::from_millis(80)), Err(e) => { stop(&mut child); break Some(Err(e.to_string())); } }
         };
         let _ = stdout.join(); let _ = stderr.join();
         let result = match result {
-            Some(Ok(take)) if !fs::read_to_string(work.join("engine.log")).is_ok_and(|log| log.contains("eos_accepted_at_patch")) => {
+            Some(Ok(take)) if !fs::read_to_string(work.join("engine.log")).is_ok_and(|log| log.lines().filter(|line| line.contains("eos_accepted_at_patch")).count() >= count) => {
                 drop(take);
                 Some(Err("The engine did not confirm end of speech. Try another seed.".into()))
             },
@@ -164,7 +272,7 @@ impl Player {
     }
 }
 
-struct App { settings: Settings, setup: Option<Child>, job: Option<Job>, takes: Vec<Take>, selected: Option<usize>, player: Option<Player>, logs: Vec<String>, message: String, cancelling: bool, log_open: bool }
+struct App { settings: Settings, setup: Option<Child>, job: Option<Job>, takes: Vec<Take>, selected: Option<usize>, player: Option<Player>, logs: Vec<String>, message: String, cancelling: bool, log_open: bool, wait_seconds: f32 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
@@ -178,6 +286,8 @@ impl App {
         style.visuals.hyperlink_color = ACCENT;
         style.visuals.selection.bg_fill = Color32::from_rgb(37, 78, 65);
         style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+        style.visuals.text_cursor.stroke = Stroke::new(2.5_f32, ACCENT);
+        style.visuals.text_cursor.blink = false;
         for widget in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] {
             widget.bg_fill = SURFACE;
             widget.weak_bg_fill = SURFACE;
@@ -201,15 +311,15 @@ impl App {
         style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
         cc.egui_ctx.set_style(style);
         let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
-        if settings.voice == LEGACY_VOICE || settings.voice == PREVIOUS_VOICE {
+        if settings.voice == LAST_VOICE || settings.voice == LEGACY_VOICE || settings.voice == PREVIOUS_VOICE {
             settings.voice = VOICE.into();
-            if settings.delivery.is_empty() { settings.delivery = EXPRESSIVE.into(); }
+            if settings.delivery.is_empty() || settings.delivery == LAST_DELIVERY { settings.delivery = EXPRESSIVE.into(); }
             if settings.text == SCRIPT { settings.text = EXPRESSIVE_SCRIPT.into(); }
         }
         if settings.engine == "backend/voxcpm2-cli.exe" { settings.engine = Settings::default().engine; }
         if settings.base == "models/VoxCPM2-BaseLM-Q8_0.gguf" { settings.base = Settings::default().base; }
         if fs::read_to_string("backend/backend-kind.txt").is_ok_and(|s| s.trim() == "cpu") { settings.cpu = true; }
-        Self { settings, setup: None, job: None, takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false }
+        Self { settings, setup: None, job: None, takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false, wait_seconds: 3.0 }
     }
     fn setup_needed(&self) -> bool {
         let defaults = Settings::default();
@@ -322,7 +432,7 @@ fn insert_vocal_tag(text: &mut String, character: usize, tag: &str) -> usize {
     text[..byte + insertion.len()].chars().count()
 }
 
-fn narration_editor(ui: &mut egui::Ui, text: &mut String) {
+fn narration_editor(ui: &mut egui::Ui, text: &mut String, wait_seconds: &mut f32) {
     let mut output = egui::TextEdit::multiline(text)
         .id_salt("narration_text")
         .desired_width(f32::INFINITY)
@@ -330,18 +440,27 @@ fn narration_editor(ui: &mut egui::Ui, text: &mut String) {
         .font(egui::TextStyle::Body)
         .hint_text("Enter the text to speak")
         .show(ui);
+    let mut selected_tag = None;
     ui.horizontal_wrapped(|ui| {
         for &(name, tag, tooltip) in VOCAL_TAGS {
             if ui.small_button(name).on_hover_text(tooltip).clicked() {
-                let index = output.state.cursor.char_range().map(|r| r.primary.index).unwrap_or_else(|| text.chars().count());
-                let next = insert_vocal_tag(text, index, tag);
-                let cursor = egui::text::CCursor::new(next);
-                output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(cursor, cursor)));
-                output.response.request_focus();
-                output.state.clone().store(ui.ctx(), output.response.id);
+                selected_tag = Some(tag.to_owned());
             }
         }
+        ui.separator();
+        ui.add(egui::DragValue::new(wait_seconds).range(0.01..=300.0).speed(0.1).suffix("s").max_decimals(3));
+        if ui.small_button("Insert wait").on_hover_text("Insert exact silence at the caret").clicked() {
+            selected_tag = Some(format!("[wait {}s]", *wait_seconds));
+        }
     });
+    if let Some(tag) = selected_tag {
+        let index = output.state.cursor.char_range().map(|r| r.primary.index).unwrap_or_else(|| text.chars().count());
+        let next = insert_vocal_tag(text, index, &tag);
+        let cursor = egui::text::CCursor::new(next);
+        output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(cursor, cursor)));
+        output.response.request_focus();
+        output.state.store(ui.ctx(), output.response.id);
+    }
 }
 
 fn clock(seconds: f32) -> String {
@@ -578,11 +697,16 @@ impl App {
                             }
                         });
                     });
-                    narration_editor(ui, &mut self.settings.text);
+                    narration_editor(ui, &mut self.settings.text, &mut self.wait_seconds);
                     muted(ui, format!("{} characters / {} words", self.settings.text.chars().count(), self.settings.text.split_whitespace().count()));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         section(ui, "Voice design");
+                        ui.menu_button("Presets", |ui| {
+                            for &(name, description) in VOICE_PRESETS {
+                                if ui.button(name).clicked() { self.settings.voice = description.into(); ui.close_menu(); }
+                            }
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Clear").clicked() { self.settings.voice.clear(); }
                         });
@@ -658,6 +782,22 @@ mod tests {
         let cursor = insert_vocal_tag(&mut text, 6, "[sigh]");
         assert_eq!(text, "Voilà [sigh] monde");
         assert_eq!(cursor, 13);
+    }
+    #[test] fn waits_parse_and_never_reach_model() {
+        let mut s = Settings::default();
+        s.text = "[wait 500ms] Hi. [wait 3s] [sigh] Bye. [wait 0.25s]".into();
+        assert_eq!(parse_script(&s.text).unwrap(), vec![ScriptPart::Wait(24000), ScriptPart::Speech("Hi.".into()), ScriptPart::Wait(144000), ScriptPart::Speech("[sigh] Bye.".into()), ScriptPart::Wait(12000)]);
+        let r = s.request(42);
+        let requests = r["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["id"], "speech-1");
+        assert_eq!(requests[0]["seed"], requests[1]["seed"]);
+        assert!(!r.to_string().contains("[wait"));
+        assert!(parse_script("Hi [wait NaNs]").is_err());
+        assert!(parse_script("Hi [wait -1s]").is_err());
+        assert!(parse_script("Hi [wait 301s]").is_err());
+        assert!(parse_script("Hi [wait 3s").is_err());
+        assert!(parse_script("[wait 3s]").is_err());
     }
     #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("work")); assert!(args.windows(2).any(|a| a[0]=="--backend" && a[1]=="cpu")); assert!(args.windows(2).any(|a| a[0]=="--model" && a[1]==s.base)); assert!(args.contains(&"--request-sequence".into())); }
     #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert_eq!(r["requests"][0]["text_chunk_size"],2048); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }

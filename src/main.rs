@@ -799,6 +799,28 @@ mod tests {
         assert!(parse_script("Hi [wait 3s").is_err());
         assert!(parse_script("[wait 3s]").is_err());
     }
+    #[test] fn waits_assemble_exact_silence() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let work = std::env::temp_dir().join(format!("phonthera-wait-test-{}-{now}", std::process::id()));
+        fs::create_dir_all(work.join("out")).unwrap();
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        for index in 0..2 {
+            let mut writer = hound::WavWriter::create(work.join("out").join(format!("{}.wav", speech_id(index))), spec).unwrap();
+            for _ in 0..480 { writer.write_sample(1000_i16).unwrap(); }
+            writer.finalize().unwrap();
+        }
+        let output = work.join("joined.wav");
+        let parts = parse_script("Hi. [wait 3s] Bye.").unwrap();
+        assemble_speech(&parts, &work, &output).unwrap();
+        let mut reader = hound::WavReader::open(&output).unwrap();
+        let samples: Vec<i16> = reader.samples().map(Result::unwrap).collect();
+        assert_eq!(samples.len(), 144960);
+        assert!(samples[480..144480].iter().all(|&x| x == 0));
+        assert!(samples[..480].iter().any(|&x| x != 0));
+        assert!(samples[144480..].iter().any(|&x| x != 0));
+        drop(reader);
+        fs::remove_dir_all(work).unwrap();
+    }
     #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("work")); assert!(args.windows(2).any(|a| a[0]=="--backend" && a[1]=="cpu")); assert!(args.windows(2).any(|a| a[0]=="--model" && a[1]==s.base)); assert!(args.contains(&"--request-sequence".into())); }
     #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert_eq!(r["requests"][0]["text_chunk_size"],2048); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }
     #[test] fn clone_request() { let mut s=Settings::default(); s.reference="ref.wav".into(); s.reference_text="Reference words.".into(); let r=s.request(42); assert_eq!(r["requests"][0]["audio"],"ref.wav"); assert_eq!(r["requests"][0]["voice_ref"],"ref.wav"); assert_eq!(r["requests"][0]["reference_text"],"Reference words."); }

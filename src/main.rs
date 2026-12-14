@@ -161,13 +161,16 @@ struct Settings {
     delivery: String,
     #[serde(default)]
     voice_defaults_migrated: bool,
-    reference: String, reference_text: String, cpu: bool, steps: u32, cfg: f32,
+    reference: String, reference_text: String,
+    #[serde(default)]
+    continuation: bool,
+    cpu: bool, steps: u32, cfg: f32,
     seed: u32, random_seed: bool, max_steps: u32,
     volume: f32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: EXPRESSIVE.into(), voice_defaults_migrated: true, reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0, volume: 1.0 }
+        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: EXPRESSIVE.into(), voice_defaults_migrated: true, reference: String::new(), reference_text: String::new(), continuation: false, cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0, volume: 1.0 }
     }
 }
 impl Settings {
@@ -180,16 +183,15 @@ impl Settings {
     }
     fn validate(&self) -> Result<(), String> {
         parse_script(&self.text)?;
-        if !(4..=30).contains(&self.steps) || !self.cfg.is_finite() || !(1.0..=3.0).contains(&self.cfg) || self.max_steps > 2000 || self.seed > i32::MAX as u32 {
+        if !(4..=30).contains(&self.steps) || !self.cfg.is_finite() || !(1.0..=3.0).contains(&self.cfg) || self.max_steps > 4096 || self.seed > i32::MAX as u32 {
             return Err("Invalid generation settings. Reset generation settings and try again.".into());
         }
         for (name, path) in [("Inference executable", &self.engine), ("VoxCPM2 GGUF", &self.base)] {
             if !Path::new(path).is_file() { return Err(format!("{name} not found: {path}")); }
         }
         if !self.reference.trim().is_empty() { validate_reference(Path::new(&self.reference))?; }
-        let invalid_control = |s: &str| s.contains('(') || s.contains(')');
-        if invalid_control(&self.delivery) || (self.reference.trim().is_empty() && invalid_control(&self.voice)) {
-            return Err("Remove parentheses from active voice and delivery instructions; they are reserved by VoxCPM2.".into());
+        if self.continuation && !self.reference.trim().is_empty() && self.reference_text.trim().is_empty() {
+            return Err("Continuation cloning requires the exact reference transcript. Switch to expressive cloning to use delivery instructions instead.".into());
         }
         Ok(())
     }
@@ -201,10 +203,17 @@ impl Settings {
     }
     #[cfg(test)]
     fn prompt(&self) -> String { self.prompt_for(&self.text) }
+    fn continuation_active(&self) -> bool {
+        self.continuation && !self.reference.trim().is_empty()
+    }
     fn prompt_for(&self, speech: &str) -> String {
-        let voice = if self.reference.trim().is_empty() { self.voice.as_str() } else { "" };
-        let control = [voice, self.delivery.as_str()].into_iter().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
         let text = speech.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The official VoxCPM2 demo disables style instructions in continuation mode.
+        if self.continuation_active() { return text; }
+        let voice = if self.reference.trim().is_empty() { self.voice.as_str() } else { "" };
+        let control = [voice, self.delivery.as_str()].into_iter()
+            .map(|s| s.replace(['(', ')', '（', '）'], " ").split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
         if control.is_empty() { text } else { format!("({control}){text}") }
     }
     fn backend(&self) -> &'static str {
@@ -216,11 +225,11 @@ impl Settings {
     fn request_for(&self, seed: u32, parts: &[ScriptPart]) -> serde_json::Value {
         let requests: Vec<_> = parts.iter().filter_map(|part| match part { ScriptPart::Speech(text) => Some(text), ScriptPart::Wait(_) => None }).enumerate().map(|(index, speech)| {
         let text = self.prompt_for(speech);
-        let limit = self.token_limit(speech);
+        let limit = self.token_limit(&text);
         let mut request = serde_json::json!({"id":speech_id(index),"text":text,"seed":seed,"num_inference_steps":self.steps,"guidance_scale":self.cfg,"text_chunk_size":TEXT_CHUNK_SIZE,"max_tokens":limit});
         if !self.reference.trim().is_empty() {
             request["voice_ref"] = serde_json::json!(self.reference);
-            if !self.reference_text.trim().is_empty() {
+            if self.continuation_active() {
                 request["audio"] = serde_json::json!(self.reference);
                 request["reference_text"] = serde_json::json!(self.reference_text.trim());
             }
@@ -229,11 +238,11 @@ impl Settings {
         }).collect();
         serde_json::json!({"requests":requests})
     }
-    fn token_limit(&self, speech: &str) -> u32 {
+    fn token_limit(&self, prompt: &str) -> u32 {
         if self.max_steps != 0 { return self.max_steps; }
-        // The conditioning prefix describes the voice; it is not spoken.
-        let spoken_chars = speech.chars().count().min(2000);
-        (80 + spoken_chars * 12 / 10).clamp(160, 2000) as u32
+        // Match the pinned engine distributor: the full conditioned text determines the budget.
+        let chars = prompt.chars().count().min(4000);
+        (80 + chars * 12 / 10).clamp(160, 4096) as u32
     }
     fn args(&self, work: &Path) -> Vec<String> {
         vec!["--model".into(),self.base.clone(),"--task".into(),"tts".into(),"--backend".into(),self.backend().into(),"--threads".into(),"4".into(),"--request-sequence".into(),work.join("request.json").to_string_lossy().into_owned(),"--session-option".into(),"voxcpm2.audiovae_encoder_sample_capacity=576000".into(),"--out-dir".into(),work.join("out").to_string_lossy().into_owned(),"--batch-manifest-out".into(),work.join("manifest.json").to_string_lossy().into_owned(),"--log".into(),"--log-file".into(),work.join("engine.log").to_string_lossy().into_owned(),"--metrics".into()]
@@ -659,7 +668,7 @@ impl App {
     fn start_generation(&mut self, audition: bool) {
         if self.job.is_some() || self.setup.is_some() { return; }
         let mut settings = self.settings.clone();
-        if audition { settings.text = AUDITION_TEXT.into(); settings.reference.clear(); settings.reference_text.clear(); }
+        if audition { settings.text = AUDITION_TEXT.into(); settings.reference.clear(); settings.reference_text.clear(); settings.continuation = false; }
         if let Err(e) = settings.validate() { self.message = e; return; }
         // Resolve every engine input and workspace path against the app directory.
         if let Err(e) = settings.resolve_paths() { self.message = e; return; }
@@ -903,7 +912,7 @@ impl App {
                         });
                         ui.collapsing("Advanced", |ui| {
                             muted(ui, "Max tokens (0 = auto)");
-                            ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(0..=2000));
+                            ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(0..=4096));
                             if ui.button("Reset generation settings").clicked() {
                                 let defaults = Settings::default();
                                 self.settings.steps = defaults.steps;
@@ -1050,6 +1059,7 @@ impl App {
                         if ui.add_enabled(self.job.is_none() && self.setup.is_none(), egui::Button::new("Lock voice")).clicked() {
                             self.settings.reference = take.path.to_string_lossy().into_owned();
                             self.settings.reference_text.clear();
+                            self.settings.continuation = false;
                             self.settings.seed = take.seed;
                             self.settings.random_seed = false;
                             self.message = "Voice locked to audition audio.".into();
@@ -1073,6 +1083,7 @@ impl App {
                                 self.settings.delivery = EXPRESSIVE.into();
                                 self.settings.reference.clear();
                                 self.settings.reference_text.clear();
+                                self.settings.continuation = false;
                             }
                         });
                     });
@@ -1094,7 +1105,8 @@ impl App {
                         editor(ui, &mut self.settings.voice, 3, "Describe speaker identity, accent and vocal texture");
                     });
                     if ui.button("Audition 4 voices").on_hover_text("Generate short samples with different seeds in one model session").clicked() { self.start_generation(true); }
-                    if !self.settings.reference.is_empty() { muted(ui, "Voice locked to reference audio; only delivery instructions are applied."); }
+                    if !self.settings.reference.is_empty() { muted(ui, if self.settings.continuation_active() { "Continuation cloning: follows the reference delivery." } else { "Expressive cloning: reference voice with your delivery instructions." }); }
+                    ui.add_enabled_ui(!self.settings.continuation_active(), |ui| {
                     ui.horizontal(|ui| {
                         section(ui, "Delivery");
                         ui.menu_button("Presets", |ui| {
@@ -1105,13 +1117,21 @@ impl App {
                         if ui.small_button("Clear").clicked() { self.settings.delivery.clear(); }
                     });
                     editor(ui, &mut self.settings.delivery, 3, "Emotion, pitch, pace, emphasis, breathing and acting direction");
+                    });
                     ui.collapsing(if self.settings.reference.is_empty() { "Reference audio (optional)" } else { "Reference audio (attached)" }, |ui| {
                         picker(ui, "Reference WAV", &mut self.settings.reference, "wav");
-                        muted(ui, "Clean speech, ideally 8–30 seconds. Transcript optional.");
-                        editor(ui, &mut self.settings.reference_text, 2, "Words spoken in the reference");
+                        muted(ui, "Clean speech, ideally 8–30 seconds.");
+                        ui.add_enabled_ui(!self.settings.reference.trim().is_empty(), |ui| {
+                            ui.selectable_value(&mut self.settings.continuation, false, "Expressive cloning").on_hover_text("Preserves speaker identity while applying emotion and delivery.");
+                            ui.selectable_value(&mut self.settings.continuation, true, "Continuation cloning").on_hover_text("Continues the reference performance; emotion instructions are disabled.");
+                        });
+                        if self.settings.continuation_active() {
+                            editor(ui, &mut self.settings.reference_text, 2, "Exact words spoken in the reference");
+                        }
                         if ui.small_button("Remove reference").clicked() {
                             self.settings.reference.clear();
                             self.settings.reference_text.clear();
+                            self.settings.continuation = false;
                         }
                     });
                 });
@@ -1204,12 +1224,12 @@ mod tests {
         assert_eq!(lines, vec!["�", "a"]);
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
-    #[test] fn auto_token_budget_ignores_voice_description() {
+    #[test] fn auto_token_budget_includes_voice_description() {
         let mut s = Settings::default();
         s.text = "Hello.".into();
         let before = s.request(42)["requests"][0]["max_tokens"].clone();
         s.voice = "Detailed voice description. ".repeat(100);
-        assert_eq!(s.request(42)["requests"][0]["max_tokens"], before);
+        assert!(s.request(42)["requests"][0]["max_tokens"].as_u64().unwrap() > before.as_u64().unwrap());
         s.max_steps = 123;
         assert_eq!(s.request(42)["requests"][0]["max_tokens"], 123);
     }
@@ -1312,6 +1332,7 @@ mod tests {
         assert_eq!(resolved, expected);
         s.reference = resolved.to_string_lossy().into_owned();
         s.reference_text = "Reference words.".into();
+        s.continuation = true;
         let r = s.request(42);
         for field in ["audio", "voice_ref"] {
             let value = r["requests"][0][field].as_str().unwrap();
@@ -1398,7 +1419,36 @@ mod tests {
         s.resolve_paths().unwrap();
         for p in [&s.engine, &s.base, &s.reference] { assert!(Path::new(p).is_absolute()); }
     }
+    #[test] fn emotion_conditioning_modes_are_exclusive() {
+        let mut s = Settings::default();
+        s.reference = "voice.wav".into();
+        s.reference_text = "A previously saved transcript.".into();
+        s.delivery = "Angry (restrained), （emphatic）".into();
+        s.text = "Hello. [wait 2s] Goodbye.".into();
+        let r = s.request(42);
+        let requests = r["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["text"], "(Angry restrained, emphatic)Hello.");
+        assert_eq!(requests[1]["text"], "(Angry restrained, emphatic)Goodbye.");
+        for request in requests {
+            assert_eq!(request["voice_ref"], "voice.wav");
+            assert!(request.get("audio").is_none());
+            assert!(request.get("reference_text").is_none());
+        }
+        s.continuation = true;
+        let r = s.request(42);
+        for (request, text) in r["requests"].as_array().unwrap().iter().zip(["Hello.", "Goodbye."]) {
+            assert_eq!(request["text"], text);
+            assert_eq!(request["voice_ref"], "voice.wav");
+            assert_eq!(request["audio"], "voice.wav");
+            assert_eq!(request["reference_text"], "A previously saved transcript.");
+        }
+        s.reference.clear();
+        assert!(s.request(42)["requests"][0]["text"].as_str().unwrap().contains("Angry restrained"));
+        let defaults: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.continuation);
+    }
     #[test] fn native_cli_arguments() { let mut s=Settings::default(); s.cpu=true; let args=s.args(Path::new("work")); assert!(args.windows(2).any(|a| a[0]=="--backend" && a[1]=="cpu")); assert!(args.windows(2).any(|a| a[0]=="--model" && a[1]==s.base)); assert!(args.contains(&"--request-sequence".into())); }
     #[test] fn design_request() { let s=Settings::default(); let r=s.request(123); assert_eq!(r["requests"][0]["seed"],123); assert_eq!(r["requests"][0]["num_inference_steps"],16); assert_eq!(r["requests"][0]["text_chunk_size"],2048); assert!(r["requests"][0]["text"].as_str().unwrap().starts_with('(')); }
-    #[test] fn clone_request() { let mut s=Settings::default(); s.reference="ref.wav".into(); s.reference_text="Reference words.".into(); let r=s.request(42); assert_eq!(r["requests"][0]["audio"],"ref.wav"); assert_eq!(r["requests"][0]["voice_ref"],"ref.wav"); assert_eq!(r["requests"][0]["reference_text"],"Reference words."); }
+    #[test] fn clone_request() { let mut s=Settings::default(); s.reference="ref.wav".into(); s.reference_text="Reference words.".into(); s.continuation=true; let r=s.request(42); assert_eq!(r["requests"][0]["audio"],"ref.wav"); assert_eq!(r["requests"][0]["voice_ref"],"ref.wav"); assert_eq!(r["requests"][0]["reference_text"],"Reference words."); }
 }

@@ -184,7 +184,7 @@ impl Settings {
     }
 }
 
-struct Take { path: PathBuf, audition: bool, seed: u32, duration: f32, sample_rate: u32, peaks: Vec<f32>, elapsed: f32 }
+struct Take { path: PathBuf, audition: bool, seed: u32, duration: f32, sample_rate: u32, peaks: Vec<f32>, elapsed: f32, eos_diagnostics: Option<PathBuf> }
 impl Take {
     fn read(path: PathBuf, seed: u32, elapsed: f32) -> Result<Self, String> {
         let mut wav = hound::WavReader::open(&path).map_err(|e| format!("Invalid WAV: {e}"))?;
@@ -197,13 +197,13 @@ impl Take {
             hound::SampleFormat::Float => for (i, sample) in wav.samples::<f32>().enumerate() { accumulate(i, sample.map_err(|e| e.to_string())?); },
             hound::SampleFormat::Int => { let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1); for (i, sample) in wav.samples::<i32>().enumerate() { accumulate(i, sample.map_err(|e| e.to_string())? as f32 / scale); } }
         }
-        Ok(Self { path, audition: false, seed, duration: samples as f32 / spec.channels as f32 / spec.sample_rate as f32, sample_rate: spec.sample_rate, peaks, elapsed })
+        Ok(Self { path, audition: false, seed, duration: samples as f32 / spec.channels as f32 / spec.sample_rate as f32, sample_rate: spec.sample_rate, peaks, elapsed, eos_diagnostics: None })
     }
 }
 
 fn assemble_speech(parts: &[ScriptPart], work: &Path, output: &Path) -> Result<(), String> {
     if matches!(parts, [ScriptPart::Speech(_)]) {
-        return fs::rename(work.join("out/speech.wav"), output).map_err(|e| format!("Engine did not produce speech.wav: {e}"));
+        return fs::copy(work.join("out/speech.wav"), output).map(|_| ()).map_err(|e| format!("Could not copy speech.wav: {e}"));
     }
     let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
     let mut writer = hound::WavWriter::create(output, spec).map_err(|e| e.to_string())?;
@@ -238,6 +238,12 @@ fn assemble_speech(parts: &[ScriptPart], work: &Path, output: &Path) -> Result<(
         }
     }
     writer.finalize().map_err(|e| e.to_string())
+}
+
+fn record_eos_status(take: &mut Take, work: &Path, count: usize) {
+    let confirmed = fs::read_to_string(work.join("engine.log"))
+        .is_ok_and(|log| log.lines().filter(|line| line.contains("eos_accepted_at_patch")).count() >= count);
+    take.eos_diagnostics = (!confirmed).then(|| work.to_path_buf());
 }
 
 enum Event { Log(String), Done(Result<Take, String>), Auditions(Vec<Take>), Cancelled }
@@ -302,13 +308,11 @@ fn launch(settings: Settings, output: PathBuf, seed: u32, audition: bool) -> Job
             return;
         }
         let result = match result {
-            Some(Ok(take)) if !fs::read_to_string(work.join("engine.log")).is_ok_and(|log| log.lines().filter(|line| line.contains("eos_accepted_at_patch")).count() >= count) => {
-                drop(take);
-                Some(Err("The engine did not confirm end of speech. Try another seed.".into()))
+            Some(Ok(Some(mut take))) => {
+                record_eos_status(&mut take, &work, count);
+                if take.eos_diagnostics.is_none() { let _ = fs::remove_dir_all(&work); }
+                Some(Ok(Some(take)))
             },
-            other => other,
-        };
-        let result = match result {
             Some(Err(e)) => Some(Err(format!("{e} Diagnostics retained at {}", work.display()))),
             other => { let _ = fs::remove_dir_all(&work); other },
         };
@@ -430,7 +434,7 @@ impl App {
         let mut finished = false;
         loop { match job.rx.try_recv() {
             Ok(Event::Log(line)) => { self.logs.push(line); if self.logs.len() > 2000 { self.logs.drain(..500); } },
-            Ok(Event::Done(result)) => { finished = true; match result { Ok(take) => { self.takes.push(take); self.selected = Some(self.takes.len()-1); self.player = None; self.message = "Generation complete.".into(); }, Err(e) => { self.message = e; self.log_open = true; } } break; },
+            Ok(Event::Done(result)) => { finished = true; match result { Ok(take) => { self.message = if let Some(work) = &take.eos_diagnostics { format!("Audio generated; ending not verified. Preview before export. Diagnostics: {}", work.display()) } else { "Generation complete.".into() }; self.takes.push(take); self.selected = Some(self.takes.len()-1); self.player = None; }, Err(e) => { self.message = e; self.log_open = true; } } break; },
             Ok(Event::Auditions(takes)) => { finished = true; let count = takes.len(); self.takes.extend(takes); self.selected = Some(self.takes.len()-1); self.player = None; self.message = format!("{count} voice auditions complete. Select a voice and lock it."); break; },
             Ok(Event::Cancelled) => { finished = true; self.message = "Generation cancelled.".into(); break; },
             Err(mpsc::TryRecvError::Empty) => break,
@@ -649,11 +653,11 @@ impl App {
                             let selected = self.selected == Some(i);
                             let take = &self.takes[i];
                             let title = format!("{} {:02}    {}", if take.audition { "Voice" } else { "Take" }, i+1, clock(take.duration));
-                            let detail = format!("Seed {} / {:.1}s render", take.seed, take.elapsed);
+                            let detail = format!("Seed {} / {:.1}s render{}", take.seed, take.elapsed, if take.eos_diagnostics.is_some() { " / Ending not verified" } else { "" });
                             let fill = if selected { Color32::from_rgb(30, 51, 45) } else { PANEL };
                             let response = ui.add_sized(
                                 [ui.available_width(), 36.0],
-                                egui::Button::new(RichText::new(title).color(if selected { ACCENT } else { FOREGROUND }))
+                                egui::Button::new(RichText::new(title).color(if take.eos_diagnostics.is_some() { WARNING } else if selected { ACCENT } else { FOREGROUND }))
                                     .fill(fill)
                                     .stroke(Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER })),
                             ).on_hover_text(detail);
@@ -725,6 +729,10 @@ impl App {
                         muted(ui, format!("{:.1} kHz / WAV", take.sample_rate as f32 / 1000.0));
                     });
                 });
+                if let Some(work) = &take.eos_diagnostics {
+                    ui.label(RichText::new("Ending not verified. Listen for truncated or repeated speech before export.").size(12.0).color(WARNING))
+                        .on_hover_text(format!("Diagnostics retained at {}", work.display()));
+                }
                 waveform(ui, Some(take), progress);
                 ui.horizontal(|ui| {
                     muted(ui, clock(position.min(duration)));
@@ -927,6 +935,29 @@ mod tests {
         assert_eq!(r["requests"][0]["voice_ref"], "voice.wav");
         assert!(r["requests"][0].get("audio").is_none());
         assert!(r["requests"][0].get("reference_text").is_none());
+    }
+    #[test] fn unconfirmed_eos_preserves_playable_audio_and_diagnostics() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let work = std::env::temp_dir().join(format!("phonthera-eos-test-{}-{now}", std::process::id()));
+        fs::create_dir_all(work.join("out")).unwrap();
+        let source = work.join("out/speech.wav");
+        let output = work.join("take.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&source, spec).unwrap();
+        for _ in 0..480 { writer.write_sample(1000_i16).unwrap(); }
+        writer.finalize().unwrap();
+        assemble_speech(&parse_script("Hello.").unwrap(), &work, &output).unwrap();
+        let mut take = Take::read(output.clone(), 42, 1.0).unwrap();
+        record_eos_status(&mut take, &work, 1);
+        assert_eq!(take.eos_diagnostics.as_deref(), Some(work.as_path()));
+        assert!(source.is_file() && output.is_file());
+        assert_eq!(fs::read(&source).unwrap(), fs::read(&output).unwrap());
+        fs::write(work.join("engine.log"), "eos_accepted_at_patch\n").unwrap();
+        record_eos_status(&mut take, &work, 2);
+        assert_eq!(take.eos_diagnostics.as_deref(), Some(work.as_path()));
+        record_eos_status(&mut take, &work, 1);
+        assert!(take.eos_diagnostics.is_none());
+        fs::remove_dir_all(work).unwrap();
     }
     #[test] fn audition_eos_blocks() {
         assert_eq!(eos_by_block("eos_accepted_at_patch\nvoxcpm2.toplu_coz.deferred\nvoxcpm2.toplu_coz.deferred\neos_accepted_at_patch\nvoxcpm2.toplu_coz.deferred", 3, false), vec![true,false,true]);

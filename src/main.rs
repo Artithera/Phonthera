@@ -9,7 +9,15 @@ use std::os::windows::process::CommandExt;
 
 const SCRIPT: &str = "Anime fans when you ask them for recommendations:\n\nAttack on Titan.\nOne Piece.\nDemon Slayer.\nJujutsu Kaisen.\n\nPlease stop recommending anime to people.";
 const VOICE: &str = "Young American woman in her early twenties, slightly husky mid-low voice, natural conversational delivery, subtle vocal fry, dry sarcasm and restrained irritation, increasingly unimpressed, deadpan punchline, casual smartphone narration.";
-const ACCENT: Color32 = Color32::from_rgb(104, 205, 175);
+const ACCENT: Color32 = Color32::from_rgb(108, 224, 183);
+const BACKGROUND: Color32 = Color32::from_rgb(13, 15, 18);
+const PANEL: Color32 = Color32::from_rgb(19, 22, 26);
+const SURFACE: Color32 = Color32::from_rgb(26, 30, 35);
+const BORDER: Color32 = Color32::from_rgb(42, 48, 55);
+const FOREGROUND: Color32 = Color32::from_rgb(230, 234, 239);
+const MUTED: Color32 = Color32::from_rgb(145, 155, 167);
+const INK: Color32 = Color32::from_rgb(10, 29, 23);
+const WARNING: Color32 = Color32::from_rgb(242, 187, 111);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -123,12 +131,36 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::from_rgb(17, 19, 22);
-        style.visuals.window_fill = Color32::from_rgb(24, 26, 30);
-        style.visuals.extreme_bg_color = Color32::from_rgb(11, 13, 15);
-        style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.35);
-        style.spacing.item_spacing = Vec2::new(9.0, 9.0);
+        style.visuals.panel_fill = BACKGROUND;
+        style.visuals.window_fill = PANEL;
+        style.visuals.extreme_bg_color = BACKGROUND;
+        style.visuals.faint_bg_color = SURFACE;
+        style.visuals.code_bg_color = BACKGROUND;
+        style.visuals.override_text_color = Some(FOREGROUND);
+        style.visuals.hyperlink_color = ACCENT;
+        style.visuals.selection.bg_fill = Color32::from_rgb(37, 78, 65);
+        style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        for widget in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] {
+            widget.bg_fill = SURFACE;
+            widget.weak_bg_fill = SURFACE;
+            widget.bg_stroke = Stroke::new(1.0, BORDER);
+            widget.fg_stroke = Stroke::new(1.0, FOREGROUND);
+        }
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 42, 48);
+        style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(35, 42, 48);
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
+        style.visuals.widgets.active.bg_fill = Color32::from_rgb(37, 78, 65);
+        style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(37, 78, 65);
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, MUTED);
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
         style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.spacing.interact_size = Vec2::new(40.0, 30.0);
+        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
         cc.egui_ctx.set_style(style);
         let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
         if settings.engine == "backend/voxcpm2-cli.exe" { settings.engine = Settings::default().engine; }
@@ -194,54 +226,333 @@ impl App {
         if let Some(i) = self.selected { if let Some(path) = rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).set_file_name("narration.wav").save_file() { let src = &self.takes[i].path; if fs::canonicalize(src).ok().zip(fs::canonicalize(&path).ok()).is_some_and(|(a,b)| a == b) { self.message = "Already saved at that location.".into(); return; } self.message = match fs::copy(src, &path) { Ok(_) => format!("Saved {}", path.display()), Err(e) => e.to_string() }; } }
     }
 }
+fn panel(fill: Color32, padding: i8) -> egui::Frame {
+    egui::Frame::default()
+        .fill(fill)
+        .inner_margin(egui::Margin::same(padding))
+}
+
+fn muted(ui: &mut egui::Ui, value: impl Into<String>) {
+    ui.label(RichText::new(value.into()).size(12.0).color(MUTED));
+}
+
+fn section(ui: &mut egui::Ui, name: &str) {
+    ui.label(RichText::new(name).size(18.0).strong());
+}
+
+fn primary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).strong().color(INK))
+        .fill(ACCENT)
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::new(154.0, 36.0))
+}
+
 fn picker(ui: &mut egui::Ui, label: &str, value: &mut String, ext: &str) {
-    ui.label(label); ui.horizontal(|ui| { let width = (ui.available_width()-82.0).max(50.0); ui.add_sized([width, 24.0], egui::TextEdit::singleline(value)); if ui.button("Browse").clicked() { if let Some(path) = rfd::FileDialog::new().add_filter(label, &[ext]).pick_file() { *value = path.to_string_lossy().into_owned(); } } });
-}
-fn slider(ui: &mut egui::Ui, label: &str, control: impl egui::Widget) { ui.label(label); ui.add(control); ui.end_row(); }
-fn waveform(ui: &mut egui::Ui, take: &Take) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 106.0), egui::Sense::hover());
-    let painter = ui.painter(); painter.rect_filled(rect, 4.0, Color32::from_rgb(11, 13, 15));
-    let center = rect.center().y; let width = rect.width()/take.peaks.len() as f32;
-    for (i, peak) in take.peaks.iter().enumerate() { let x = rect.left()+(i as f32+0.5)*width; let height = (peak*rect.height()*0.44).max(0.5); painter.line_segment([egui::pos2(x,center-height),egui::pos2(x,center+height)], Stroke::new(width.min(2.0), ACCENT)); }
-}
-impl eframe::App for App {
-    fn save(&mut self, storage: &mut dyn eframe::Storage) { eframe::set_value(storage, "settings", &self.settings); }
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.poll(); self.poll_setup(); if self.setup.is_some() || self.job.is_some() || self.player.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused()) { ctx.request_repaint_after(Duration::from_millis(100)); }
-        let busy = self.job.is_some() || self.setup.is_some();
-        egui::TopBottomPanel::top("top").show(ctx, |ui| { ui.add_space(5.0); ui.horizontal(|ui| { ui.heading(RichText::new("Phonthera").size(22.0).color(ACCENT)); ui.separator(); ui.label("VoxCPM2"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(if self.setup.is_some() { "Downloading models" } else if busy { "Generating locally" } else { "Local inference" }); }); }); ui.add_space(5.0); });
-        egui::SidePanel::right("settings").resizable(true).default_width(300.0).min_width(260.0).show(ctx, |ui| { egui::ScrollArea::vertical().show(ui, |ui| { ui.heading("Generation"); ui.add_enabled_ui(!busy, |ui| {
-            egui::Grid::new("parameters").num_columns(2).show(ui, |ui| {
-                slider(ui,"Diffusion steps",egui::DragValue::new(&mut self.settings.steps).range(4..=30));
-                slider(ui,"CFG",egui::DragValue::new(&mut self.settings.cfg).range(1.0..=3.0).speed(0.05));
-                slider(ui,"Max tokens (0 = auto)",egui::DragValue::new(&mut self.settings.max_steps).range(0..=2000));
-                slider(ui,"Random seed",egui::Checkbox::without_text(&mut self.settings.random_seed));
-                ui.label("Seed"); ui.add_enabled(!self.settings.random_seed,egui::DragValue::new(&mut self.settings.seed).range(0..=i32::MAX as u32)); ui.end_row();
-            }); ui.separator(); ui.heading("Engine"); ui.radio_value(&mut self.settings.cpu,false,"GPU offload"); ui.radio_value(&mut self.settings.cpu,true,"CPU only"); 
-            picker(ui,"CLI executable", &mut self.settings.engine,"exe"); picker(ui,"VoxCPM2 GGUF", &mut self.settings.base,"gguf");
-            ui.hyperlink_to("Backend setup", "https://github.com/alexturkey/voxcpm2-turkce-ses-tasarimi/releases/tag/v0.3.2"); ui.hyperlink_to("Model weights", "https://huggingface.co/audio-cpp/audio.cpp-gguf");
-        }); }); });
-        egui::CentralPanel::default().show(ctx, |ui| { egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Narration"); ui.add_enabled_ui(!busy, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut self.settings.text).desired_width(f32::INFINITY).desired_rows(8).hint_text("Text to synthesize"));
-                ui.horizontal(|ui| { ui.heading("Voice design"); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.small_button("AnimeHub preset").clicked() { self.settings.text = SCRIPT.into(); self.settings.voice = VOICE.into(); self.settings.reference.clear(); self.settings.reference_text.clear(); } }); });
-                ui.add(egui::TextEdit::multiline(&mut self.settings.voice).desired_width(f32::INFINITY).desired_rows(4).hint_text("Describe the voice and delivery in natural language"));
-                ui.collapsing("Reference audio (optional)", |ui| { picker(ui,"Reference WAV",&mut self.settings.reference,"wav"); ui.label("Reference transcript"); ui.add(egui::TextEdit::multiline(&mut self.settings.reference_text).desired_width(f32::INFINITY).desired_rows(2)); if ui.small_button("Clear reference").clicked() { self.settings.reference.clear(); self.settings.reference_text.clear(); } });
-            });
-            ui.horizontal(|ui| { if self.setup.is_some() { ui.spinner(); ui.label("Downloading local assets"); } else if !busy && self.setup_needed() && Path::new("setup.ps1").is_file() { if ui.button("Download engine and models").clicked() { self.start_setup(); } } else if busy { ui.spinner(); ui.label(format!("{:.1}s elapsed", self.job.as_ref().unwrap().started.elapsed().as_secs_f32())); if ui.add_enabled(!self.cancelling,egui::Button::new(if self.cancelling {"Cancelling"} else {"Cancel"})).clicked() { let _ = self.job.as_ref().unwrap().cancel.send(()); self.cancelling = true; } } else { if ui.add(egui::Button::new(RichText::new("Generate speech").color(Color32::from_rgb(10,25,20)).strong()).fill(ACCENT)).clicked() { self.generate(); } } ui.label(format!("{} characters", self.settings.text.chars().count())); });
-            if !self.message.is_empty() { ui.label(&self.message); }
-            ui.separator(); ui.heading("Takes");
-            if self.takes.is_empty() { ui.weak("Generated audio will appear here."); } else {
-                egui::ComboBox::from_id_salt("take_select").selected_text(self.selected.map(|i| format!("Take {} · {:.1}s",i+1,self.takes[i].duration)).unwrap_or_default()).show_ui(ui, |ui| { for (i,t) in self.takes.iter().enumerate() { if ui.selectable_value(&mut self.selected,Some(i),format!("Take {} · {:.1}s · seed {}",i+1,t.duration,t.seed)).changed() { self.player = None; } } });
-                if let Some(i) = self.selected { let take = &self.takes[i]; waveform(ui,take); ui.label(format!("{:.2}s audio · {} Hz · {:.1}s generation · seed {}",take.duration,take.sample_rate,take.elapsed,take.seed)); ui.horizontal(|ui| { let playing = self.player.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused()); if ui.button(if playing {"Pause"} else {"Play"}).clicked() { self.play(); } if ui.button("Stop").clicked() { self.player = None; } if ui.button("Export WAV").clicked() { self.export(); } if ui.button("Use seed").clicked() { self.settings.seed = self.takes[i].seed; self.settings.random_seed = false; } }); }
+    muted(ui, label);
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 84.0).max(45.0);
+        ui.add_sized([width, 30.0], egui::TextEdit::singleline(value));
+        if ui.button("Browse").clicked() {
+            if let Some(path) = rfd::FileDialog::new().add_filter(label, &[ext]).pick_file() {
+                *value = path.to_string_lossy().into_owned();
             }
-            ui.separator(); ui.checkbox(&mut self.log_open,"Engine log"); if self.log_open { egui::ScrollArea::vertical().id_salt("log").max_height(200.0).stick_to_bottom(true).show(ui,|ui| { ui.add(egui::Label::new(RichText::new(self.logs.join("\n")).monospace().size(11.0)).wrap()); }); }
-        }); });
+        }
+    });
+}
+
+fn editor(ui: &mut egui::Ui, value: &mut String, rows: usize, hint: &str) {
+    ui.add(
+        egui::TextEdit::multiline(value)
+            .desired_width(f32::INFINITY)
+            .desired_rows(rows)
+            .font(egui::TextStyle::Body)
+            .hint_text(hint),
+    );
+}
+
+fn clock(seconds: f32) -> String {
+    let seconds = seconds.max(0.0) as u64;
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn waveform(ui: &mut egui::Ui, take: Option<&Take>, progress: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 112.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, BACKGROUND);
+    let plot = rect.shrink2(Vec2::new(12.0, 13.0));
+    let y = plot.center().y;
+    for i in 0..=4 {
+        let x = plot.left() + plot.width() * i as f32 / 4.0;
+        p.line_segment([egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())], Stroke::new(1.0, BORDER));
+    }
+    p.line_segment([egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)], Stroke::new(1.0, BORDER));
+    if let Some(take) = take {
+        let step = plot.width() / take.peaks.len() as f32;
+        for (i, peak) in take.peaks.iter().enumerate() {
+            let x = plot.left() + (i as f32 + 0.5) * step;
+            let height = (peak * plot.height() * 0.47).max(0.5);
+            let color = if i as f32 / (take.peaks.len() as f32) < progress { ACCENT } else { Color32::from_rgb(66, 132, 112) };
+            p.line_segment([egui::pos2(x, y-height), egui::pos2(x, y+height)], Stroke::new(step.clamp(0.5, 2.0), color));
+        }
+        if progress > 0.0 {
+            let x = plot.left() + plot.width() * progress.clamp(0.0, 1.0);
+            p.line_segment([egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())], Stroke::new(1.5, ACCENT));
+        }
+    } else {
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "No audio generated", egui::FontId::proportional(13.0), MUTED);
+    }
+}
+
+impl App {
+    fn header(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header")
+            .frame(panel(PANEL, 14).stroke(Stroke::new(1.0, BORDER)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::hover());
+                    let p = ui.painter_at(r);
+                    for (i, h) in [8.0, 17.0, 27.0, 19.0, 10.0].into_iter().enumerate() {
+                        let x = r.left() + 3.0 + i as f32 * 6.0;
+                        p.line_segment([egui::pos2(x, r.center().y-h/2.0), egui::pos2(x, r.center().y+h/2.0)], Stroke::new(3.0, ACCENT));
+                    }
+                    ui.label(RichText::new("Phonthera").size(23.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        muted(ui, "VoxCPM2 / Q8");
+                        ui.separator();
+                        let ready = Path::new(&self.settings.engine).is_file() && Path::new(&self.settings.base).is_file();
+                        let (status, color) = if self.setup.is_some() { ("Downloading", WARNING) } else if self.job.is_some() { ("Generating", ACCENT) } else if ready { ("Ready", ACCENT) } else { ("Setup required", WARNING) };
+                        ui.label(RichText::new(status).color(color).size(13.0));
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                    });
+                });
+            });
+    }
+
+    fn inspector(&mut self, ctx: &egui::Context, busy: bool) {
+        egui::SidePanel::left("inspector")
+            .default_width(272.0)
+            .min_width(250.0)
+            .max_width(340.0)
+            .resizable(true)
+            .frame(panel(PANEL, 16).stroke(Stroke::new(1.0, BORDER)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().id_salt("inspector_scroll").show(ui, |ui| {
+                    section(ui, "Generation");
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        muted(ui, "Diffusion steps");
+                        ui.add(egui::Slider::new(&mut self.settings.steps, 4..=30));
+                        muted(ui, "Guidance (CFG)");
+                        ui.add(egui::Slider::new(&mut self.settings.cfg, 1.0..=3.0).step_by(0.05));
+                        ui.checkbox(&mut self.settings.random_seed, "Randomize seed");
+                        ui.horizontal(|ui| {
+                            muted(ui, "Seed");
+                            ui.add_enabled(!self.settings.random_seed, egui::DragValue::new(&mut self.settings.seed).range(0..=i32::MAX as u32));
+                        });
+                        ui.collapsing("Advanced", |ui| {
+                            muted(ui, "Max tokens (0 = auto)");
+                            ui.add(egui::DragValue::new(&mut self.settings.max_steps).range(0..=2000));
+                            if ui.button("Reset generation settings").clicked() {
+                                let defaults = Settings::default();
+                                self.settings.steps = defaults.steps;
+                                self.settings.cfg = defaults.cfg;
+                                self.settings.max_steps = defaults.max_steps;
+                                self.settings.seed = defaults.seed;
+                                self.settings.random_seed = defaults.random_seed;
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        section(ui, "Engine");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.settings.cpu, false, "GPU");
+                            ui.selectable_value(&mut self.settings.cpu, true, "CPU");
+                        });
+                        ui.label(RichText::new(self.settings.backend().to_uppercase()).size(13.0).color(ACCENT));
+                        ui.collapsing("Model & runtime paths", |ui| {
+                            picker(ui, "Executable", &mut self.settings.engine, "exe");
+                            picker(ui, "Model (GGUF)", &mut self.settings.base, "gguf");
+                            ui.hyperlink_to("Backend releases", "https://github.com/alexturkey/voxcpm2-turkce-ses-tasarimi/releases/tag/v0.3.2");
+                            ui.hyperlink_to("Model weights", "https://huggingface.co/audio-cpp/audio.cpp-gguf");
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    section(ui, "Takes");
+                    if self.takes.is_empty() {
+                        muted(ui, "No takes in this session.");
+                    } else {
+                        for i in (0..self.takes.len()).rev() {
+                            let selected = self.selected == Some(i);
+                            let take = &self.takes[i];
+                            let title = format!("Take {:02}    {}", i+1, clock(take.duration));
+                            let detail = format!("Seed {} / {:.1}s render", take.seed, take.elapsed);
+                            let fill = if selected { Color32::from_rgb(30, 51, 45) } else { PANEL };
+                            let response = ui.add_sized(
+                                [ui.available_width(), 36.0],
+                                egui::Button::new(RichText::new(title).color(if selected { ACCENT } else { FOREGROUND }))
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0, if selected { ACCENT } else { BORDER })),
+                            ).on_hover_text(detail);
+                            if response.clicked() {
+                                self.selected = Some(i);
+                                self.player = None;
+                            }
+                        }
+                    }
+                });
+            });
+    }
+
+    fn action_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("actions")
+            .frame(panel(PANEL, 12).stroke(Stroke::new(1.0, BORDER)))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.setup.is_some() {
+                        ui.spinner();
+                        ui.label("Downloading engine and model");
+                    } else if let Some(job) = &self.job {
+                        ui.spinner();
+                        ui.label(format!("Generating / {:.1}s", job.started.elapsed().as_secs_f32()));
+                        if ui.add_enabled(!self.cancelling, egui::Button::new(if self.cancelling { "Cancelling..." } else { "Cancel" })).clicked() {
+                            let _ = job.cancel.send(());
+                            self.cancelling = true;
+                        }
+                    } else if self.setup_needed() && Path::new("setup.ps1").is_file() {
+                        if ui.add(primary("Download engine and models")).clicked() { self.start_setup(); }
+                    } else if ui.add(primary("Generate speech")).clicked() {
+                        self.generate();
+                    }
+                    if !self.message.is_empty() {
+                        ui.label(RichText::new(&self.message).size(13.0).color(if self.message.contains("complete") || self.message.contains("ready") || self.message.starts_with("Saved") { ACCENT } else { WARNING }));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.small_button(if self.log_open { "Hide engine log" } else { "Engine log" }).clicked() { self.log_open = !self.log_open; }
+                    if self.log_open && ui.small_button("Clear").clicked() { self.logs.clear(); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        muted(ui, format!("{} lines", self.logs.len()));
+                    });
+                });
+                if self.log_open {
+                    egui::ScrollArea::vertical().id_salt("engine_log").max_height(142.0).stick_to_bottom(true).show(ui, |ui| {
+                        if self.logs.is_empty() { muted(ui, "No engine output."); }
+                        else {
+                            ui.add(egui::Label::new(RichText::new(self.logs.join("\n")).monospace().size(11.0).color(MUTED)).wrap());
+                        }
+                    });
+                }
+            });
+    }
+
+    fn output(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Preview");
+        panel(PANEL, 12).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let selected = self.selected.and_then(|i| self.takes.get(i).map(|take| (i, take)));
+            let playing = self.player.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
+            let position = self.player.as_ref().map(|p| p.sink.get_pos().as_secs_f32()).unwrap_or(0.0);
+            let (seed, enabled) = if let Some((i, take)) = selected {
+                let duration = take.duration;
+                let progress = (position / duration.max(0.001)).clamp(0.0, 1.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Take {:02}", i+1)).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        muted(ui, format!("{:.1} kHz / WAV", take.sample_rate as f32 / 1000.0));
+                    });
+                });
+                waveform(ui, Some(take), progress);
+                ui.horizontal(|ui| {
+                    muted(ui, clock(position.min(duration)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        muted(ui, format!("{} / {:.1}s render", clock(duration), take.elapsed));
+                    });
+                });
+                (take.seed, true)
+            } else {
+                waveform(ui, None, 0.0);
+                (0, false)
+            };
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(if playing { "Pause" } else { "Play" }).clicked() { self.play(); }
+                    if ui.button("Stop").clicked() { self.player = None; }
+                    if ui.button("Export WAV").clicked() { self.export(); }
+                    if ui.button("Use seed").clicked() { self.settings.seed = seed; self.settings.random_seed = false; }
+                });
+            });
+        });
+    }
+
+    fn workspace(&mut self, ctx: &egui::Context, busy: bool) {
+        egui::CentralPanel::default().frame(panel(BACKGROUND, 22)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("workspace_scroll").show(ui, |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Narration").size(24.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("AnimeHub preset").clicked() {
+                                self.settings.text = SCRIPT.into();
+                                self.settings.voice = VOICE.into();
+                                self.settings.reference.clear();
+                                self.settings.reference_text.clear();
+                            }
+                        });
+                    });
+                    editor(ui, &mut self.settings.text, 7, "Enter the text to speak");
+                    muted(ui, format!("{} characters / {} words", self.settings.text.chars().count(), self.settings.text.split_whitespace().count()));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        section(ui, "Voice design");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Clear").clicked() { self.settings.voice.clear(); }
+                        });
+                    });
+                    editor(ui, &mut self.settings.voice, 4, "Describe the speaker, tone and delivery");
+                    ui.collapsing(if self.settings.reference.is_empty() { "Reference audio (optional)" } else { "Reference audio (attached)" }, |ui| {
+                        picker(ui, "Reference WAV", &mut self.settings.reference, "wav");
+                        muted(ui, "Exact reference transcript");
+                        editor(ui, &mut self.settings.reference_text, 2, "Words spoken in the reference");
+                        if ui.small_button("Remove reference").clicked() {
+                            self.settings.reference.clear();
+                            self.settings.reference_text.clear();
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                self.output(ui);
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "settings", &self.settings);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll();
+        self.poll_setup();
+        let busy = self.job.is_some() || self.setup.is_some();
+        if busy || self.player.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused()) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.header(ctx);
+        self.action_bar(ctx);
+        self.inspector(ctx, busy);
+        self.workspace(ctx, busy);
     }
 }
 fn main() -> eframe::Result<()> {
     if let Ok(exe) = std::env::current_exe() { if let Some(dir) = exe.parent() { if dir.join("setup.ps1").is_file() || (dir.join("models").is_dir() && dir.join("backend").is_dir()) { let _ = std::env::set_current_dir(dir); } } }
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1050.0,790.0]).with_min_inner_size([760.0,580.0]), ..Default::default() };
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1160.0,820.0]).with_min_inner_size([840.0,600.0]), ..Default::default() };
     eframe::run_native("Phonthera",options,Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 

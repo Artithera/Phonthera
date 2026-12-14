@@ -136,20 +136,23 @@ struct Settings {
     engine: String, base: String, text: String, voice: String,
     #[serde(default)]
     delivery: String,
+    #[serde(default)]
+    voice_defaults_migrated: bool,
     reference: String, reference_text: String, cpu: bool, steps: u32, cfg: f32,
     seed: u32, random_seed: bool, max_steps: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: EXPRESSIVE.into(), reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0 }
+        Self { engine: "backend/audiocpp_cli.exe".into(), base: "models/voxcpm2-q8_0.gguf".into(), text: EXPRESSIVE_SCRIPT.into(), voice: VOICE.into(), delivery: EXPRESSIVE.into(), voice_defaults_migrated: true, reference: String::new(), reference_text: String::new(), cpu: false, steps: 16, cfg: 2.0, seed: 42, random_seed: true, max_steps: 0 }
     }
 }
 impl Settings {
     fn migrate_voice_defaults(&mut self) {
-        if self.voice == CASUAL_VOICE && self.delivery == CASUAL_DELIVERY {
+        if !self.voice_defaults_migrated && self.voice == CASUAL_VOICE && self.delivery == CASUAL_DELIVERY {
             self.voice = VOICE.into();
             self.delivery = EXPRESSIVE.into();
         }
+        self.voice_defaults_migrated = true;
     }
     fn validate(&self) -> Result<(), String> {
         parse_script(&self.text)?;
@@ -887,12 +890,19 @@ mod tests {
         assert_eq!(request["requests"][0]["text"], format!("({}, {}){}", VOICE, EXPRESSIVE, SCRIPT.split_whitespace().collect::<Vec<_>>().join(" ")));
         s.voice = CASUAL_VOICE.into();
         s.delivery = CASUAL_DELIVERY.into();
+        s.voice_defaults_migrated = false;
         s.text = "Custom narration.".into();
         s.migrate_voice_defaults();
         assert_eq!(s.voice, VOICE);
         assert_eq!(s.delivery, EXPRESSIVE);
         assert_eq!(s.text, "Custom narration.");
+        s.voice = CASUAL_VOICE.into();
+        s.delivery = CASUAL_DELIVERY.into();
+        s.migrate_voice_defaults();
+        assert_eq!(s.voice, CASUAL_VOICE);
+        assert_eq!(s.delivery, CASUAL_DELIVERY);
         s.voice = "My custom voice".into();
+        s.voice_defaults_migrated = false;
         s.delivery = CASUAL_DELIVERY.into();
         s.migrate_voice_defaults();
         assert_eq!(s.voice, "My custom voice");

@@ -139,21 +139,21 @@ impl App {
         style.visuals.override_text_color = Some(FOREGROUND);
         style.visuals.hyperlink_color = ACCENT;
         style.visuals.selection.bg_fill = Color32::from_rgb(37, 78, 65);
-        style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
         for widget in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] {
             widget.bg_fill = SURFACE;
             widget.weak_bg_fill = SURFACE;
-            widget.bg_stroke = Stroke::new(1.0, BORDER);
-            widget.fg_stroke = Stroke::new(1.0, FOREGROUND);
+            widget.bg_stroke = Stroke::new(1.0_f32, BORDER);
+            widget.fg_stroke = Stroke::new(1.0_f32, FOREGROUND);
         }
         style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 42, 48);
         style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(35, 42, 48);
-        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, MUTED);
         style.visuals.widgets.active.bg_fill = Color32::from_rgb(37, 78, 65);
         style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(37, 78, 65);
-        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, MUTED);
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, MUTED);
         style.spacing.item_spacing = Vec2::new(10.0, 10.0);
         style.spacing.button_padding = Vec2::new(12.0, 7.0);
         style.spacing.interact_size = Vec2::new(40.0, 30.0);
@@ -283,9 +283,9 @@ fn waveform(ui: &mut egui::Ui, take: Option<&Take>, progress: f32) {
     let y = plot.center().y;
     for i in 0..=4 {
         let x = plot.left() + plot.width() * i as f32 / 4.0;
-        p.line_segment([egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())], Stroke::new(1.0, BORDER));
+        p.line_segment([egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())], Stroke::new(1.0_f32, BORDER));
     }
-    p.line_segment([egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)], Stroke::new(1.0, BORDER));
+    p.line_segment([egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)], Stroke::new(1.0_f32, BORDER));
     if let Some(take) = take {
         let step = plot.width() / take.peaks.len() as f32;
         for (i, peak) in take.peaks.iter().enumerate() {
@@ -296,7 +296,7 @@ fn waveform(ui: &mut egui::Ui, take: Option<&Take>, progress: f32) {
         }
         if progress > 0.0 {
             let x = plot.left() + plot.width() * progress.clamp(0.0, 1.0);
-            p.line_segment([egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())], Stroke::new(1.5, ACCENT));
+            p.line_segment([egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())], Stroke::new(1.5_f32, ACCENT));
         }
     } else {
         p.text(rect.center(), egui::Align2::CENTER_CENTER, "No audio generated", egui::FontId::proportional(13.0), MUTED);
@@ -306,14 +306,14 @@ fn waveform(ui: &mut egui::Ui, take: Option<&Take>, progress: f32) {
 impl App {
     fn header(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("header")
-            .frame(panel(PANEL, 14).stroke(Stroke::new(1.0, BORDER)))
+            .frame(panel(PANEL, 14).stroke(Stroke::new(1.0_f32, BORDER)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::hover());
                     let p = ui.painter_at(r);
                     for (i, h) in [8.0, 17.0, 27.0, 19.0, 10.0].into_iter().enumerate() {
                         let x = r.left() + 3.0 + i as f32 * 6.0;
-                        p.line_segment([egui::pos2(x, r.center().y-h/2.0), egui::pos2(x, r.center().y+h/2.0)], Stroke::new(3.0, ACCENT));
+                        p.line_segment([egui::pos2(x, r.center().y-h/2.0), egui::pos2(x, r.center().y+h/2.0)], Stroke::new(3.0_f32, ACCENT));
                     }
                     ui.label(RichText::new("Phonthera").size(23.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -335,7 +335,7 @@ impl App {
             .min_width(250.0)
             .max_width(340.0)
             .resizable(true)
-            .frame(panel(PANEL, 16).stroke(Stroke::new(1.0, BORDER)))
+            .frame(panel(PANEL, 16).stroke(Stroke::new(1.0_f32, BORDER)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().id_salt("inspector_scroll").show(ui, |ui| {
                     section(ui, "Generation");
@@ -395,7 +395,7 @@ impl App {
                                 [ui.available_width(), 36.0],
                                 egui::Button::new(RichText::new(title).color(if selected { ACCENT } else { FOREGROUND }))
                                     .fill(fill)
-                                    .stroke(Stroke::new(1.0, if selected { ACCENT } else { BORDER })),
+                                    .stroke(Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER })),
                             ).on_hover_text(detail);
                             if response.clicked() {
                                 self.selected = Some(i);
@@ -409,7 +409,7 @@ impl App {
 
     fn action_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("actions")
-            .frame(panel(PANEL, 12).stroke(Stroke::new(1.0, BORDER)))
+            .frame(panel(PANEL, 12).stroke(Stroke::new(1.0_f32, BORDER)))
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if self.setup.is_some() {
@@ -451,7 +451,7 @@ impl App {
 
     fn output(&mut self, ui: &mut egui::Ui) {
         section(ui, "Preview");
-        panel(PANEL, 12).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
+        panel(PANEL, 12).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let selected = self.selected.and_then(|i| self.takes.get(i).map(|take| (i, take)));
             let playing = self.player.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod avatar;
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use rodio::{Decoder, OutputStream, Sink};
 use serde::{Deserialize, Serialize};
@@ -647,7 +648,7 @@ impl Player {
     }
 }
 
-struct App { settings: Settings, setup: Option<Child>, job: Option<Job>, history: Option<Receiver<Vec<Take>>>, takes: Vec<Take>, selected: Option<usize>, player: Option<Player>, logs: Vec<String>, message: String, cancelling: bool, log_open: bool, wait_seconds: f32 }
+struct App { avatar: avatar::AvatarState, avatar_tab: bool, settings: Settings, setup: Option<Child>, job: Option<Job>, history: Option<Receiver<Vec<Take>>>, takes: Vec<Take>, selected: Option<usize>, player: Option<Player>, logs: Vec<String>, message: String, cancelling: bool, log_open: bool, wait_seconds: f32 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
@@ -704,7 +705,8 @@ impl App {
             let directory = std::path::absolute("takes").unwrap_or_else(|_| PathBuf::from("takes"));
             let _ = tx.send(recover_history(&directory, startup_time));
         });
-        Self { settings, setup: None, job: None, history: Some(history), takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false, wait_seconds: 3.0 }
+        let avatar_settings = cc.storage.and_then(|s| eframe::get_value(s, "avatar_settings")).unwrap_or_default();
+        Self { avatar: avatar::AvatarState::new(avatar_settings), avatar_tab: false, settings, setup: None, job: None, history: Some(history), takes: vec![], selected: None, player: None, logs: vec![], message: String::new(), cancelling: false, log_open: false, wait_seconds: 3.0 }
     }
     fn setup_needed(&self) -> bool {
         let defaults = Settings::default();
@@ -736,7 +738,7 @@ impl App {
     }
     fn generate(&mut self) { self.start_generation(false); }
     fn start_generation(&mut self, audition: bool) {
-        if self.job.is_some() || self.setup.is_some() { return; }
+        if self.job.is_some() || self.setup.is_some() || self.avatar.busy() { return; }
         let mut settings = self.settings.clone();
         if audition { settings.text = AUDITION_TEXT.into(); settings.reference.clear(); settings.reference_text.clear(); settings.continuation = false; }
         if let Err(e) = settings.validate() { self.message = e; return; }
@@ -929,7 +931,7 @@ fn waveform(ui: &mut egui::Ui, take: Option<&Take>, progress: f32) {
 }
 
 impl App {
-    fn header(&self, ctx: &egui::Context) {
+    fn header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("header")
             .frame(panel(PANEL, 14).stroke(Stroke::new(1.0_f32, BORDER)))
             .show(ctx, |ui| {
@@ -941,11 +943,14 @@ impl App {
                         p.line_segment([egui::pos2(x, r.center().y-h/2.0), egui::pos2(x, r.center().y+h/2.0)], Stroke::new(3.0_f32, ACCENT));
                     }
                     ui.label(RichText::new("Phonthera").size(23.0).strong());
+                    ui.separator();
+                    ui.selectable_value(&mut self.avatar_tab, false, "Narration");
+                    ui.selectable_value(&mut self.avatar_tab, true, "Avatar");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        muted(ui, format!("VoxCPM2 / {}", self.settings.backend().to_uppercase()));
+                        muted(ui, if self.avatar_tab { "TalkingHead".into() } else { format!("VoxCPM2 / {}", self.settings.backend().to_uppercase()) });
                         ui.separator();
                         let ready = Path::new(&self.settings.engine).is_file() && Path::new(&self.settings.base).is_file();
-                        let (status, color) = if self.setup.is_some() { ("Downloading", WARNING) } else if self.job.is_some() { ("Generating", ACCENT) } else if ready { ("Ready", ACCENT) } else { ("Setup required", WARNING) };
+                        let (status, color) = if self.avatar.busy() { ("Animating / setup", ACCENT) } else if self.avatar_tab { ("Local", ACCENT) } else if self.setup.is_some() { ("Downloading", WARNING) } else if self.job.is_some() { ("Generating", ACCENT) } else if ready { ("Ready", ACCENT) } else { ("Setup required", WARNING) };
                         ui.label(RichText::new(status).color(color).size(13.0));
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 3.5, color);
@@ -1217,20 +1222,31 @@ impl App {
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "settings", &self.settings);
+        eframe::set_value(storage, "avatar_settings", &self.avatar.settings);
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_history();
         self.poll();
         self.poll_setup();
-        let busy = self.job.is_some() || self.setup.is_some();
+        self.avatar.poll();
+        let busy = self.job.is_some() || self.setup.is_some() || self.avatar.busy();
         if busy || self.history.is_some() || self.player.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused()) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.header(ctx);
-        self.action_bar(ctx);
-        self.inspector(ctx, busy);
-        self.workspace(ctx, busy);
+        if self.avatar_tab {
+            let take = self.selected.and_then(|i| self.takes.get(i)).map(|t| t.path.as_path());
+            self.avatar.ui(ctx, self.job.is_some() || self.setup.is_some(), take);
+        } else {
+            if self.avatar.busy() {
+                egui::TopBottomPanel::bottom("avatar_active").frame(panel(PANEL, 12)).show(ctx, |ui| {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label("Avatar job running."); if ui.button("Open Avatar").clicked() { self.avatar_tab = true; } });
+                });
+            } else { self.action_bar(ctx); }
+            self.inspector(ctx, busy);
+            self.workspace(ctx, busy);
+        }
     }
 }
 fn main() -> eframe::Result<()> {

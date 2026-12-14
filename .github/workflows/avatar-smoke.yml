@@ -31,12 +31,12 @@ jobs:
             & curl.exe -q --fail --location --retry 3 --proto '=https' --proto-redir '=https' --output $dest "$base/$name"
             if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $files[$name]) { throw "Fixture verification failed: $name" }
           }
-          & .\avatar-runtime\ffmpeg\ffmpeg.exe -nostdin -v error -y -ss 1 -i avatar-fixtures/english_female_2.wav -t 1.5 -ar 16000 -ac 1 -c:a pcm_s16le avatar-fixtures/short.wav
+          & .\avatar-runtime\ffmpeg\ffmpeg.exe -nostdin -v error -y -ss 1 -i avatar-fixtures/english_female_2.wav -t 5 -ar 16000 -ac 1 -c:a pcm_s16le avatar-fixtures/short.wav
           if ($LASTEXITCODE -ne 0) { throw 'Fixture audio preparation failed.' }
           @'
           Synthetic portrait animation of a CC0 photo by Jeremy Bishop:
           https://commons.wikimedia.org/wiki/File:Curly_hair_and_freckles_man_(Unsplash).jpg
-          Speech excerpt from Google FLEURS, CC BY 4.0, trimmed to 1.5 seconds:
+          Speech excerpt from Google FLEURS, CC BY 4.0, trimmed to 5 seconds:
           https://huggingface.co/datasets/google/fleurs
           https://creativecommons.org/licenses/by/4.0/
           Ampixa example inventory:

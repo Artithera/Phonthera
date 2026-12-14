@@ -212,7 +212,7 @@ impl Settings {
         if self.continuation_active() { return text; }
         let voice = if self.reference.trim().is_empty() { self.voice.as_str() } else { "" };
         let control = [voice, self.delivery.as_str()].into_iter()
-            .map(|s| s.replace(['(', ')', '（', '）'], " ").split_whitespace().collect::<Vec<_>>().join(" "))
+            .map(|s| s.replace(['(', ')', '（', '）'], " ").split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ","))
             .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
         if control.is_empty() { text } else { format!("({control}){text}") }
     }

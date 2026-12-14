@@ -10,7 +10,24 @@ $root = (Get-Location).Path
 $kind = $Backend.ToLowerInvariant()
 $source = Join-Path $root 'upstream/llama.cpp-omni'
 New-Item -ItemType Directory -Force (Split-Path $source) | Out-Null
-Run 'git' @('clone','--depth','1','https://github.com/tc-mb/llama.cpp-omni.git',$source)
+# Pin the engine revision so each backend is built from identical source.
+$revision = '76819dd4b11132bc73cb0a5c0855571a6ea3999f'
+Run 'git' @('init',$source)
+Run 'git' @('-C',$source,'remote','add','origin','https://github.com/tc-mb/llama.cpp-omni.git')
+Run 'git' @('-C',$source,'fetch','--depth','1','origin',$revision)
+Run 'git' @('-C',$source,'checkout','--detach','FETCH_HEAD')
+
+# Windows compatibility fixes for the pinned upstream revision.
+function Replace-Required([string]$Path,[string]$Old,[string]$New) {
+    $content = [IO.File]::ReadAllText($Path)
+    if (-not $content.Contains($Old)) { throw "Upstream patch context missing: $Path" }
+    [IO.File]::WriteAllText($Path,$content.Replace($Old,$New),[Text.UTF8Encoding]::new($false))
+}
+$mmap = Join-Path $source 'src/llama-mmap.h'
+Replace-Required $mmap '#include <memory>' "#include <memory>`n#include <string>"
+$moe = Join-Path $source 'src/llama-moe-slot.cpp'
+Replace-Required $moe '#include <io.h>' "#include <io.h>`nstruct iovec { void * iov_base; size_t iov_len; };"
+Replace-Required $moe 'const ssize_t result = _read(fd, cur[0].iov_base, (unsigned int) cur[0].iov_len);' 'const int result = _read(fd, cur[0].iov_base, (unsigned int) std::min(cur[0].iov_len, (size_t) INT_MAX));'
 $build = Join-Path $source 'build-release'
 $flags = @('-S',$source,'-B',$build,'-G','Visual Studio 17 2022','-A','x64','-DGGML_NATIVE=OFF','-DLLAMA_BUILD_TESTS=OFF','-DLLAMA_BUILD_EXAMPLES=OFF','-DLLAMA_BUILD_TOOLS=ON','-DLLAMA_CURL=OFF','-DBUILD_SHARED_LIBS=ON')
 if ($Backend -eq 'CUDA') { $flags += @('-DGGML_CUDA=ON','-DCMAKE_CUDA_ARCHITECTURES=61-real;75-real;86-real;89-real;90-real;120-real;61-virtual') }

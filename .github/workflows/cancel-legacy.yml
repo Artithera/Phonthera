@@ -1,0 +1,26 @@
+name: Cancel obsolete native build
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/cancel-legacy.yml'
+permissions:
+  actions: write
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel superseded native compilation run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          run='repos/Artithera/Phonthera/actions/runs/49237208546'
+          status=$(gh api "$run" --jq '.status')
+          if [[ "$status" == completed ]]; then
+            echo 'Obsolete run already completed.'
+            exit 0
+          fi
+          gh api --method POST "$run/cancel"
+          echo 'Cancellation requested for obsolete run 49237208546.'

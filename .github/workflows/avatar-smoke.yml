@@ -1,0 +1,59 @@
+name: Avatar native smoke
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/avatar-smoke.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned CPU runtime
+        shell: powershell
+        run: .\setup-avatar.ps1 -Backend CPU -Quality realtime
+      - name: Fetch and verify upstream licensed fixtures
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force avatar-fixtures | Out-Null
+          $base = 'https://raw.githubusercontent.com/Ampixa/talkinghead/887c7fc0581cd58ec68ab5f3951722befa861109/ampixa_talkinghead/web/examples'
+          $files = @{
+            'face15.jpg' = 'bcea616902cd7d1a4766247f2509935ca54fee3e1635b56711c7e7bdbd28c9a2'
+            'english_female_2.wav' = 'e5a3bcfed0fc33d60499fac94c0f47a7cdda8f094b2dc1a02f5288748b1d3bb1'
+          }
+          foreach ($name in $files.Keys) {
+            $dest = Join-Path avatar-fixtures $name
+            & curl.exe -q --fail --location --retry 3 --proto '=https' --proto-redir '=https' --output $dest "$base/$name"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $files[$name]) { throw "Fixture verification failed: $name" }
+          }
+          & .\avatar-runtime\ffmpeg\ffmpeg.exe -nostdin -v error -y -ss 1 -i avatar-fixtures/english_female_2.wav -t 1.5 -ar 16000 -ac 1 -c:a pcm_s16le avatar-fixtures/short.wav
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture audio preparation failed.' }
+          @'
+          Synthetic portrait animation of a CC0 photo by Jeremy Bishop:
+          https://commons.wikimedia.org/wiki/File:Curly_hair_and_freckles_man_(Unsplash).jpg
+          Speech excerpt from Google FLEURS, CC BY 4.0, trimmed to 1.5 seconds:
+          https://huggingface.co/datasets/google/fleurs
+          https://creativecommons.org/licenses/by/4.0/
+          Ampixa example inventory:
+          https://github.com/Ampixa/talkinghead/blob/887c7fc0581cd58ec68ab5f3951722befa861109/examples/ATTRIBUTION.md
+          '@ | Set-Content avatar-fixtures/ATTRIBUTION.txt
+      - name: Render actual speech-driven video
+        shell: pwsh
+        env:
+          PHONTHERA_AVATAR_SMOKE_IMAGE: avatar-fixtures/face15.jpg
+          PHONTHERA_AVATAR_SMOKE_AUDIO: avatar-fixtures/short.wav
+        run: cargo test --locked avatar::tests::native_avatar_smoke -- --ignored --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-avatar-smoke
+          path: |
+            avatars/smoke/*.mp4
+            avatars/smoke/*.log
+            avatar-fixtures/ATTRIBUTION.txt
+          if-no-files-found: warn
